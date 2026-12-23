@@ -3,10 +3,10 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>慢慢急 不要来</title>
+  <title>慢慢搭 不要急</title>
   <link rel="icon" type="image/png" href="favicon.png" />
   <link rel="apple-touch-icon" href="favicon.png" />
-  <link rel="stylesheet" href="styles.css?v=38" />
+  <link rel="stylesheet" href="styles.css?v=63" />
 </head>
 <body>
   <div class="app">
@@ -17,27 +17,31 @@
           <img src="avatar.jpg?v=1" alt="慢慢急" />
         </span>
         <span class="brand-text">
-          <strong>慢慢急 不要来</strong>
+          <strong>慢慢搭 不要急</strong>
           <small>UA Campaign Ops</small>
         </span>
       </div>
 
       <nav class="nav" aria-label="主导航">
-        <button class="nav-item active" data-view="today">
+        <button class="nav-item active" data-view="rules">
+          <svg viewBox="0 0 24 24" width="18" height="18"><path d="M4 4h16v16H4zM4 9h16M4 14h16M10 4v16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>
+          <span>任务区</span>
+        </button>
+        <button class="nav-item" data-view="today">
           <svg viewBox="0 0 24 24" width="18" height="18"><path d="M4 5h16v14H4zM4 9h16M9 9v10" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
-          <span>campaign搭建</span>
+          <span>搭建区</span>
         </button>
         <button class="nav-item" data-view="restricted">
           <svg viewBox="0 0 24 24" width="18" height="18"><path d="M12 3 4 6v6c0 5 3.5 8.5 8 9 4.5-.5 8-4 8-9V6l-8-3Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M12 8v5M12 16h.01" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
-          <span>受限处理</span>
+          <span>维护区</span>
         </button>
         <button class="nav-item" data-view="history">
           <svg viewBox="0 0 24 24" width="18" height="18"><path d="M6 3h9l4 4v14H6zM15 3v5h4M9 12h7M9 16h7" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
-          <span>查看日报</span>
+          <span>日报区</span>
         </button>
         <button class="nav-item" data-view="settings">
           <svg viewBox="0 0 24 24" width="18" height="18"><circle cx="12" cy="12" r="3" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M19.4 15a1.6 1.6 0 0 0 .3 1.8l.1.1-2.8 2.8-.1-.1a1.6 1.6 0 0 0-1.8-.3 1.6 1.6 0 0 0-1 1.5V21h-4v-.2a1.6 1.6 0 0 0-1-1.5 1.6 1.6 0 0 0-1.8.3l-.1.1L4.2 17l.1-.1a1.6 1.6 0 0 0 .3-1.8 1.6 1.6 0 0 0-1.5-1H3v-4h.2a1.6 1.6 0 0 0 1.5-1 1.6 1.6 0 0 0-.3-1.8L4.2 7 7 4.2l.1.1a1.6 1.6 0 0 0 1.8.3 1.6 1.6 0 0 0 1-1.5V3h4v.2a1.6 1.6 0 0 0 1 1.5 1.6 1.6 0 0 0 1.8-.3l.1-.1L19.8 7l-.1.1a1.6 1.6 0 0 0-.3 1.8 1.6 1.6 0 0 0 1.5 1H21v4h-.2a1.6 1.6 0 0 0-1.4 1Z" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>
-          <span>设置</span>
+          <span>设置区</span>
         </button>
       </nav>
 
@@ -60,36 +64,32 @@
 
     <!-- ============ 主内容 ============ -->
     <main class="main">
+      <div class="storage-error" id="storage-error" hidden role="alert">
+        本地存储写入失败（可能空间已满或浏览器禁用了存储），本次修改未保存。请先「导出全部数据」备份，再清理旧记录。
+      </div>
+
       <!-- ---------- 视图：今日工作台 ---------- -->
-      <section id="view-today" class="view active">
+      <section id="view-today" class="view">
         <header class="page-head">
           <div>
-            <h1>campaign搭建</h1>
+            <h1>搭建区</h1>
           </div>
           <div class="date-controls">
             <button class="btn btn-ghost btn-sm" id="btn-yesterday" title="切换到昨天">前一天</button>
             <input type="date" id="date-picker" class="date-input" />
             <button class="btn btn-ghost btn-sm" id="btn-today" title="切换到今天">今天</button>
-            <button class="btn btn-sm gap-toggle" id="gap-toggle" type="button" aria-expanded="false" title="查看 UAC 断更排查">
-              <svg viewBox="0 0 24 24" width="15" height="15"><path d="M12 3 2 20h20L12 3Zm0 6v5m0 3h.01" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
-              <span>UAC 断更</span>
-              <span class="gap-badge" id="gap-badge" hidden></span>
-            </button>
           </div>
         </header>
 
         <div class="readonly-banner" id="readonly-badge" hidden>
           <svg viewBox="0 0 24 24" width="16" height="16"><path d="M6 10V7a6 6 0 0 1 12 0v3M5 10h14v11H5z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>
-          <span>查看模式仅供查看，不能修改任务完成状态。需要编辑请点右上角「今天」返回当天。</span>
+          <span>已锁定记录仅供查看，不能修改任务完成状态（前一天数据在次日中午 12:00 后锁定）。需要编辑请点右上角「今天」返回当天。</span>
         </div>
-
-        <!-- UAC 断更提醒横幅 -->
-        <div class="uac-gap-alert" id="uac-gap-alert" hidden></div>
 
         <!-- 配置卡片 -->
         <div class="card config-card">
           <div class="card-head">
-            <h2>配置今日范围</h2>
+            <h2>搭建补充</h2>
             <div class="card-actions">
               <button class="btn btn-ghost btn-sm" id="reset-config" type="button" title="清空当前配置，恢复默认选项">重置配置</button>
               <button class="btn btn-ghost btn-sm config-toggle" id="config-toggle" type="button" aria-expanded="true" title="收起配置">
@@ -158,17 +158,6 @@
               </div>
             </div>
 
-            <div class="config-row" id="roas-count-row" hidden>
-              <div class="config-label">
-                <span>ROAS3.0 创建条数</span>
-              </div>
-              <div class="count-box">
-                <button type="button" class="count-step" id="roas-count-minus" aria-label="减少条数">−</button>
-                <input type="number" id="roas-count-input" min="1" max="99" step="1" inputmode="numeric" />
-                <span class="count-unit">条 / 产品 × 国家</span>
-                <button type="button" class="count-step" id="roas-count-plus" aria-label="增加条数">+</button>
-              </div>
-            </div>
           </div>
 
           <div class="config-foot">
@@ -245,6 +234,7 @@
               <button class="btn btn-ghost btn-sm" id="uncheck-all">取消勾选</button>
               <button class="btn btn-ghost btn-sm" id="export-csv">导出 CSV</button>
               <button class="btn btn-danger-ghost btn-sm" id="clear-day">清空本日</button>
+              <button class="btn btn-ghost btn-sm" id="list-undo" disabled title="撤回上一次操作（添加 / 勾选 / 删除 / 清空）">↩ 撤回</button>
             </div>
           </div>
           <div class="table-wrap">
@@ -271,11 +261,113 @@
         </div>
       </section>
 
+      <!-- ---------- 视图：规则加量 ---------- -->
+      <section id="view-rules" class="view active">
+        <header class="page-head">
+          <div>
+            <h1>任务区</h1>
+          </div>
+          <div class="date-controls">
+            <button class="btn btn-ghost btn-sm" id="rules-prev" title="切换到昨天">前一天</button>
+            <input type="date" id="rules-date-picker" class="date-input" />
+            <button class="btn btn-ghost btn-sm" id="rules-today" title="切换到今天">今天</button>
+            <button class="btn btn-sm gap-toggle" id="rules-gap-toggle" type="button" title="展开/收起断更与每日补建提醒">
+              <svg viewBox="0 0 24 24" width="15" height="15"><path d="M12 3 2 20h20L12 3Zm0 6v5m0 3h.01" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              <span>待补提醒</span>
+              <span class="gap-badge" id="rules-gap-badge" hidden></span>
+            </button>
+          </div>
+        </header>
+
+        <div class="uac-gap-alert" id="uac-gap-alert" hidden></div>
+
+        <div class="version-warn" id="version-warn" hidden>
+          <svg viewBox="0 0 24 24" width="16" height="16"><path d="M12 3 2 20h20L12 3Zm0 6v5m0 3h.01" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          <span>检测到页面版本过旧（点亮表未加载）。请<strong>强制刷新</strong>：Mac 按 ⌘+Shift+R，Windows 按 Ctrl+Shift+R。</span>
+        </div>
+
+        <div class="readonly-banner" id="rules-readonly" hidden>
+          <svg viewBox="0 0 24 24" width="16" height="16"><path d="M6 10V7a6 6 0 0 1 12 0v3M5 10h14v11H5z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>
+          <span>查看模式仅供查看，历史日期不能解析或添加</span>
+        </div>
+
+        <div class="card rules-input-card">
+          <div class="card-head">
+            <h2>今日判断</h2>
+            <div class="card-actions">
+              <button class="btn btn-ghost btn-sm" id="rules-paste-toggle" type="button" title="粘贴主管发的 3.0 条数表">粘贴 3.0 数量</button>
+              <button class="btn btn-ghost btn-sm" id="rules-clear-input" type="button" title="清空本日录入与建议">清空录入</button>
+            </div>
+          </div>
+
+          <div class="rules-paste-box" id="rules-paste-box" hidden>
+            <textarea id="rules-counts-text" class="rules-textarea" rows="4" spellcheck="false" placeholder="产品 印尼 巴西 美国 越南 泰国&#10;FFB 14 9 2 2 3&#10;SUM 4 4 1 1 4&#10;TPO 5 6 3 2 1"></textarea>
+            <div class="rules-paste-actions">
+              <span class="rules-paste-tip">列顺序 ID / BR / US / VN / TH，表头可带中文</span>
+              <button class="btn btn-primary btn-sm" id="rules-parse-counts" type="button">识别并标色</button>
+            </div>
+          </div>
+
+          <div id="rules-lit-grid" class="rules-mini-wrap"></div>
+
+          <div class="rules-foot rules-foot-main">
+            <button class="btn btn-primary" id="rules-generate">
+              <svg viewBox="0 0 24 24" width="16" height="16"><path d="M4 5h16M4 12h16M4 19h10" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+              生成建议清单
+            </button>
+          </div>
+          <p class="config-readonly-hint" id="rules-input-readonly-hint" hidden>历史日期只读，无法录入或解析</p>
+        </div>
+
+        <div class="card rules-suggest-card" id="rules-suggest-card" hidden>
+          <div class="card-head">
+            <h2>建议清单</h2>
+            <div class="card-actions">
+              <button class="btn btn-ghost btn-sm" id="rules-check-all" type="button">全选</button>
+              <button class="btn btn-ghost btn-sm" id="rules-uncheck-all" type="button">取消勾选</button>
+            </div>
+          </div>
+          <div class="rules-stat" id="rules-stat"></div>
+          <div class="table-wrap">
+            <table class="task-table rules-table">
+              <thead>
+                <tr>
+                  <th class="col-check"><input type="checkbox" id="rules-head-check" title="全选/取消" /></th>
+                  <th>来源</th>
+                  <th>产品</th>
+                  <th>国家</th>
+                  <th>事件</th>
+                  <th>目标</th>
+                  <th>账户</th>
+                  <th>账户ID</th>
+                  <th>新旧</th>
+                </tr>
+              </thead>
+              <tbody id="rules-tbody"></tbody>
+            </table>
+          </div>
+          <div class="rules-foot rules-foot-add">
+            <div class="config-summary-line">
+              <button class="btn btn-sm undo-add" id="rules-undo" disabled title="撤回上一次规则加量">↩ 撤回添加</button>
+            </div>
+            <div class="rules-add-actions">
+              <span class="rules-add-preview" id="rules-add-preview"></span>
+              <button class="btn btn-primary" id="rules-add">一键添加</button>
+            </div>
+          </div>
+        </div>
+
+        <details class="rules-doc" id="rules-doc">
+          <summary>建议清单遵循规则</summary>
+          <div class="rules-doc-list" id="rules-doc-list"></div>
+        </details>
+      </section>
+
       <!-- ---------- 视图：受限处理 ---------- -->
       <section id="view-restricted" class="view">
         <header class="page-head">
           <div>
-            <h1>受限处理</h1>
+            <h1>维护区</h1>
           </div>
           <div class="date-controls">
             <button class="btn btn-ghost btn-sm" id="restricted-prev" title="切换到昨天">前一天</button>
@@ -331,7 +423,7 @@
       <section id="view-history" class="view">
         <header class="page-head">
           <div>
-            <h1>查看日报</h1>
+            <h1>日报区</h1>
           </div>
         </header>
 
@@ -355,10 +447,6 @@
               <span>path 已自检</span>
             </label>
             <label class="check-row">
-              <input type="checkbox" id="report-task-checked" />
-              <span>完成任务打勾</span>
-            </label>
-            <label class="check-row">
               <input type="checkbox" id="report-video-updated" />
               <span>视频产出更新</span>
             </label>
@@ -371,10 +459,16 @@
           <pre id="report-text" class="report-text"></pre>
         </div>
 
-        <div class="card history-card">
+        <div class="card history-card" id="history-card">
           <div class="card-head">
             <div>
               <h2>按日期查看</h2>
+            </div>
+            <div class="card-actions">
+              <button class="btn btn-ghost btn-sm config-toggle" id="history-toggle" type="button" aria-expanded="true" title="收起按日期查看">
+                <span class="config-toggle-text">收起</span>
+                <svg class="config-toggle-icon" viewBox="0 0 24 24" width="15" height="15"><path d="M6 15l6-6 6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              </button>
             </div>
           </div>
           <div id="history-list" class="history-list"></div>
@@ -385,7 +479,7 @@
       <section id="view-settings" class="view">
         <header class="page-head">
           <div>
-            <h1>设置</h1>
+            <h1>设置区</h1>
           </div>
         </header>
 
@@ -406,7 +500,7 @@
           </div>
 
           <div class="card setting-card compact-card uac-mini-card">
-            <div class="card-head"><div><h2>UAC 监控产品</h2></div></div>
+            <div class="card-head"><div><h2>目标产品</h2><p class="card-desc">UAC 断更排查与 ROAS 规则共用</p></div></div>
             <div class="chips" id="monitor-product-chips"></div>
           </div>
 
@@ -424,6 +518,7 @@
             <div class="card-head">
               <div><h2>广告账户</h2></div>
               <div class="card-actions">
+                <button class="btn btn-ghost btn-sm" id="account-bulk-paste" type="button" title="从表格复制后批量识别导入">批量粘贴识别</button>
                 <button class="btn btn-ghost btn-sm config-toggle" id="account-toggle" type="button" aria-expanded="true" title="收起账户">
                   <span class="config-toggle-text">收起</span>
                   <svg class="config-toggle-icon" viewBox="0 0 24 24" width="15" height="15"><path d="M6 15l6-6 6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
@@ -447,7 +542,44 @@
     </main>
   </div>
 
+  <div class="modal-backdrop" id="bulk-paste-modal" hidden>
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="bulk-paste-title">
+      <div class="modal-head">
+        <h2 id="bulk-paste-title">批量粘贴识别 · 广告账户</h2>
+        <button type="button" class="modal-close" id="bulk-paste-close" title="关闭">×</button>
+      </div>
+      <div class="modal-body">
+        <p class="hint">从表格直接复制粘贴，自动识别「产品简称 / 广告账户名称 / 广告账户ID / 新旧」四列（代理商列忽略）；支持 Tab、逗号或空格分隔，可无表头。新 / ALL 识别为新账号，旧 / PT 识别为旧账号。</p>
+        <textarea id="bulk-paste-text" class="bulk-paste-text" rows="7" placeholder="把表格里的多行数据直接粘贴到这里…"></textarea>
+        <div class="bulk-paste-status" id="bulk-paste-status">粘贴后自动识别</div>
+        <div class="bulk-paste-preview" id="bulk-paste-preview"></div>
+      </div>
+      <div class="modal-foot">
+        <button type="button" class="btn btn-ghost" id="bulk-paste-cancel">取消</button>
+        <button type="button" class="btn btn-primary" id="bulk-paste-confirm" disabled>确认导入</button>
+      </div>
+    </div>
+  </div>
+
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
-  <script src="app.js?v=62"></script>
+  <script src="app.js?v=97"></script>
+  <script>
+  // 版本自检（内联，不随 app.js 缓存）：若已切到规则页但点亮表没有格子，说明 JS 是旧缓存，提示强制刷新
+  (function () {
+    function check() {
+      var view = document.getElementById('view-rules');
+      var warn = document.getElementById('version-warn');
+      var grid = document.getElementById('rules-lit-grid');
+      if (!view || !warn || !grid) return;
+      var visible = view.classList.contains('active');
+      var hasTable = !!grid.querySelector('table');
+      var hasCells = grid.querySelectorAll('.lit-cell').length > 0;
+      warn.hidden = !(visible && hasTable && !hasCells);
+    }
+    window.addEventListener('load', function () { setTimeout(check, 400); });
+    var rulesNav = document.querySelector('.nav-item[data-view="rules"]');
+    if (rulesNav) rulesNav.addEventListener('click', function () { setTimeout(check, 120); });
+  })();
+  </script>
 </body>
 </html>

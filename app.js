@@ -57,7 +57,7 @@
   const DEFAULT_PROCESS_BASE = { date: '2026-12-15', number: 78 };
   // 工作天数基准：某日期是当月第几个工作日（仅周一至周五）
   const DEFAULT_WORKDAY_BASE = { date: '2026-12-15', number: 11 };
-  // UAC 断更排查：监控产品，连续 3 天无「UAC2.5 + 目标国任一」任务则在第 4 天提醒
+  // 目标产品：UAC 断更排查与 ROAS 规则共用；连续 3 天无「UAC2.5 + 目标国任一」任务则在第 4 天提醒
   const DEFAULT_MONITOR_PRODUCTS = ['FFB', 'SUM', 'TPO'];
   const WATCH_COUNTRIES = ['ID', 'BR', 'US', 'VN', 'TH'];
   // ROAS3.0 默认目标：选中 3.0 且尚未设置目标时自动预置 90
@@ -72,12 +72,28 @@
     monitorProducts: DEFAULT_MONITOR_PRODUCTS.slice(),
     monitorCountries: WATCH_COUNTRIES.slice(),
     // 每日补建规则：key = 产品|国家，value = 每账户每天条数
-    dailyBuild: { 'TPO|ID': 2 }
+    dailyBuild: { 'TPO|ID': 2 },
+    // 规则加量：默认阈值与规则国家（目标产品统一取 settings.monitorProducts）
+    ruleConfig: {
+      countries: WATCH_COUNTRIES.slice(),
+      minCount: 5,
+      rule1Count: 2,
+      rule2Count: 1,
+      goalA: 'goal70',
+      goalB: 'goal80',
+      goalID: 'goal90',
+      gapDays: 3,
+      gapCount: 1,
+      coverDays: 7,
+      coverCount: 2
+    }
   };
 
   let store = loadStore();
   let draft = normalizeDraft(store.lastDraft);
   let currentDate = todayStr();
+  let lastKnownToday = currentDate; // 跨天检测锚点：页面长期打开时自动刷新只读状态
+  let lastKnownLockCutoff = lockCutoffDate(); // 中午 12:00 锁定切换锚点
   let readOnly = false; // 历史日期（早于今天）只读：可查看，不可勾选/编辑/追加
   let undoStack = []; // 「追加到清单」操作历史栈：每项为追加前的 { date, tasks, summaryLog } 快照，支持连续多步撤回
   let applyConfigCollapsed = null; // 配置区收起/展开，bindEvents 中赋值，setDate 中调用
@@ -85,8 +101,13 @@
   let gapExpanded = !!(store.ui && store.ui.gapExpanded);
   // 设置页「广告账户」折叠状态持久化，刷新后保持
   let accountCollapsed = !!(store.ui && store.ui.accountCollapsed);
-  let gridDetail = null; // 四天网格的明细展开项：{ date, product }
+  // 日报页「按日期查看」折叠状态持久化，刷新后保持
+  let historyCollapsed = !!(store.ui && store.ui.historyCollapsed);
+  let applyHistoryCollapsed = null;
+  let gridDetail = null; // 七天建记录网格的明细展开项：{ date, product, event }
   let dailyAddOpen = false; // 设置页「添加每日补建规则」表单是否展开
+  let lastStoreBytes = null; // 上次成功保存的字节数，避免每次渲染重复全量序列化
+  let storageFailed = false; // 本地存储写入失败时展示常驻横幅，不被成功 toast 覆盖
 
   /* ---------------- 工具函数 ---------------- */
   function pad(n) { return String(n).padStart(2, '0'); }
@@ -98,6 +119,13 @@
     const [y, m, d] = str.split('-').map(Number);
     const dt = new Date(y, m - 1, d + days);
     return `${dt.getFullYear()}-${pad(dt.getMonth() + 1)}-${pad(dt.getDate())}`;
+  }
+  // 锁定口径：前一天可编辑到次日中午 12:00，12:00 起锁定；更早日期始终锁定，今天始终可编辑
+  function lockCutoffDate() {
+    return new Date().getHours() < 12 ? shiftDate(todayStr(), -1) : todayStr();
+  }
+  function isDateLocked(dateStr) {
+    return !!dateStr && dateStr < lockCutoffDate();
   }
   function weekdayOf(str) {
     const [y, m, d] = str.split('-').map(Number);
@@ -114,11 +142,6 @@
     s = s.replace(/^goal/, '');
     if (!/^\d+(\.\d+)?$/.test(s)) return null;
     return 'goal' + s;
-  }
-  // 创建条数：至少 1 条，最多 99 条，非法值回退为 1（兼容旧 ROAS 输入）
-  function normalizeRoasCount(v) {
-    const n = parseInt(v, 10);
-    return Number.isFinite(n) && n > 0 ? Math.min(n, 99) : 1;
   }
   function eventConfig(event) {
     return EVENT_CONFIG[event] || { label: event || '', countOptions: [1, 2], needGoals: false, supportGapCheck: false, accountStrategy: 'new-first' };
@@ -160,10 +183,6 @@
     const short = num ? `${product}_${num}` : String(acc && acc.name || '');
     const type = acc && acc.type === 'new' ? '新' : acc && acc.type === 'old' ? '旧' : '';
     return `${short}${type ? '（' + type + '）' : ''}`;
-  }
-  function formatTime(ts) {
-    const d = new Date(ts);
-    return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
   }
   function normalizeProcessBase(b) {
     if (b && /^\d{4}-\d{2}-\d{2}$/.test(b.date) && Number.isFinite(Number(b.number))) {
@@ -232,45 +251,158 @@
     if (old && old.enabled === true && products.includes('TPO')) migrate('TPO', old.perAccount || 2);
     return out;
   }
-  // 账户清单：数据被清空（空对象/空数组/无效项）时，用默认账户补回；非空的用户数据原样保留
+  // 规则加量配置：国家必须仍在设置列表里；数值阈值兜底为默认（目标产品统一取 settings.monitorProducts）
+  function normalizeRuleConfig(v, settings) {
+    const def = JSON.parse(JSON.stringify(DEFAULT_SETTINGS.ruleConfig));
+    if (!v || typeof v !== 'object') return def;
+    const countries = (settings && Array.isArray(settings.countries)) ? settings.countries : DEFAULT_SETTINGS.countries;
+    if (Array.isArray(v.countries)) {
+      const list = v.countries.filter((c, i) => typeof c === 'string' && countries.includes(c) && v.countries.indexOf(c) === i);
+      if (list.length) def.countries = list;
+    }
+    const num = (key, lo, hi) => {
+      const n = Number(v[key]);
+      if (Number.isFinite(n)) def[key] = Math.min(hi, Math.max(lo, Math.floor(n)));
+    };
+    num('minCount', 1, 99);
+    num('rule1Count', 1, 10);
+    num('rule2Count', 1, 10);
+    num('gapDays', 1, 7);
+    num('gapCount', 1, 10);
+    num('coverDays', 1, 30);
+    num('coverCount', 1, 10);
+    ['goalA', 'goalB', 'goalID'].forEach(k => {
+      const g = normGoal(v[k]);
+      if (g) def[k] = g;
+    });
+    return def;
+  }
+  // 规则加量录入数据结构：counts/lit 均以 产品|国家 为 key
+  // counts = 3.0 现有条数；lit = 点亮状态（{ on:true, uac:1|2 } 或 { on:false }）
+  function emptyRuleInput() {
+    return { counts: {}, lit: {}, suggestions: [], generated: false, parsedAt: null };
+  }
+  function normalizeRuleInput(v) {
+    const base = emptyRuleInput();
+    if (!v || typeof v !== 'object') return base;
+    if (v.counts && typeof v.counts === 'object' && !Array.isArray(v.counts)) base.counts = v.counts;
+    if (v.lit && typeof v.lit === 'object' && !Array.isArray(v.lit)) {
+      Object.keys(v.lit).forEach(k => {
+        const cell = v.lit[k];
+        if (cell && typeof cell === 'object') base.lit[k] = { on: !!cell.on, uac: cell.uac === 1 ? 1 : 2 };
+      });
+    }
+    // 兼容旧版：曾有 roi/acct 表，升级后不再使用，忽略即可
+    base.suggestions = Array.isArray(v.suggestions) ? v.suggestions.filter(isPlainObject) : [];
+    base.generated = !!v.generated;
+    base.parsedAt = v.parsedAt || null;
+    return base;
+  }
+  function ruleInputOf(dateStr) {
+    const rec = store.dates[dateStr || currentDate] || (store.dates[dateStr || currentDate] = {});
+    if (!rec.ruleInput) rec.ruleInput = emptyRuleInput();
+    return rec.ruleInput;
+  }
+  // 账户清单：字段缺失或结构非法时用默认账户补回；用户主动清空为 [] 时保留空列表
   function normalizeAccounts(accs) {
     const out = (accs && typeof accs === 'object' && !Array.isArray(accs)) ? accs : {};
     Object.keys(DEFAULT_ACCOUNTS).forEach(p => {
+      if (!Object.prototype.hasOwnProperty.call(out, p)) {
+        out[p] = JSON.parse(JSON.stringify(DEFAULT_ACCOUNTS[p]));
+        return;
+      }
       const cur = out[p];
-      if (!Array.isArray(cur) || cur.length === 0 ||
+      if (!Array.isArray(cur) ||
           !cur.every(a => a && typeof a.name === 'string' && a.name.trim() && typeof a.id === 'string')) {
         out[p] = JSON.parse(JSON.stringify(DEFAULT_ACCOUNTS[p]));
       }
     });
     return out;
   }
+  function isPlainObject(v) { return !!(v && typeof v === 'object' && !Array.isArray(v)); }
+  function validDateKey(d) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(d)) return false;
+    const [y, m, day] = d.split('-').map(Number);
+    const dt = new Date(y, m - 1, day);
+    return dt.getFullYear() === y && dt.getMonth() === m - 1 && dt.getDate() === day;
+  }
+  // 单日记录清洗：任务/摘要必须是数组，受限/录入必须是对象，非法日期键直接丢弃
+  function sanitizeRec(rec) {
+    if (!isPlainObject(rec)) return {};
+    const out = Object.assign({}, rec);
+    if (Array.isArray(out.tasks)) out.tasks = out.tasks.filter(t => isPlainObject(t) && typeof t.id === 'string');
+    else delete out.tasks;
+    if (!Array.isArray(out.summaryLog)) delete out.summaryLog;
+    if (isPlainObject(out.restricted)) {
+      if (!Array.isArray(out.restricted.items)) out.restricted = Object.assign({}, out.restricted, { items: [] });
+    } else delete out.restricted;
+    if (isPlainObject(out.ruleInput)) out.ruleInput = normalizeRuleInput(out.ruleInput);
+    else delete out.ruleInput;
+    if (isPlainObject(out.addedBrief)) {
+      const brief = {};
+      Object.keys(out.addedBrief).forEach(k => {
+        if (typeof out.addedBrief[k] === 'string') brief[k] = out.addedBrief[k];
+      });
+      out.addedBrief = brief;
+    } else delete out.addedBrief;
+    return out;
+  }
+  // 载入与导入共用：先严格校验结构，再逐字段补默认，避免畸形数据导致渲染抛错或日期污染
+  function sanitizeStore(data) {
+    if (!isPlainObject(data) || !isPlainObject(data.settings) || !isPlainObject(data.dates)) {
+      throw new Error('文件格式不正确');
+    }
+    const settings = Object.assign({}, data.settings);
+    const dates = {};
+    Object.keys(data.dates).forEach(d => {
+      if (validDateKey(d)) dates[d] = sanitizeRec(data.dates[d]);
+    });
+    ['products', 'countries', 'goals'].forEach(k => {
+      if (!Array.isArray(settings[k])) settings[k] = DEFAULT_SETTINGS[k].slice();
+      else settings[k] = settings[k].filter(x => typeof x === 'string');
+    });
+    settings.accounts = normalizeAccounts(settings.accounts);
+    settings.processBase = normalizeProcessBase(settings.processBase);
+    settings.workdayBase = normalizeWorkdayBase(settings.workdayBase);
+    settings.monitorProducts = normalizeMonitorProducts(settings.monitorProducts, settings.products);
+    settings.monitorCountries = normalizeMonitorCountries(settings.monitorCountries, settings.countries);
+    settings.dailyBuild = normalizeDailyBuild(settings.dailyBuild, settings);
+    settings.ruleConfig = normalizeRuleConfig(settings.ruleConfig, settings);
+    return {
+      settings, dates,
+      lastDraft: isPlainObject(data.lastDraft) ? data.lastDraft : null,
+      ui: isPlainObject(data.ui) ? data.ui : {}
+    };
+  }
   function loadStore() {
     try {
       const raw = localStorage.getItem(STORAGE_KEY);
       if (!raw) throw new Error('empty');
-      const data = JSON.parse(raw);
-      if (!data || typeof data !== 'object' || !data.settings || !data.dates) throw new Error('bad');
-      // 兼容旧/损坏数据：缺失字段一律补默认，避免 normalizeDraft 抛错导致整页空白
-      if (!Array.isArray(data.settings.products)) data.settings.products = DEFAULT_SETTINGS.products.slice();
-      if (!Array.isArray(data.settings.countries)) data.settings.countries = DEFAULT_SETTINGS.countries.slice();
-      if (!Array.isArray(data.settings.goals)) data.settings.goals = DEFAULT_SETTINGS.goals.slice();
-      data.settings.accounts = normalizeAccounts(data.settings.accounts);
-      data.settings.processBase = normalizeProcessBase(data.settings.processBase);
-      data.settings.workdayBase = normalizeWorkdayBase(data.settings.workdayBase);
-      data.settings.monitorProducts = normalizeMonitorProducts(data.settings.monitorProducts, data.settings.products);
-      data.settings.monitorCountries = normalizeMonitorCountries(data.settings.monitorCountries, data.settings.countries);
-      data.settings.dailyBuild = normalizeDailyBuild(data.settings.dailyBuild, data.settings);
-      return {
-        settings: data.settings, dates: data.dates, lastDraft: data.lastDraft || null,
-        ui: data.ui && typeof data.ui === 'object' ? data.ui : {}
-      };
+      return sanitizeStore(JSON.parse(raw));
     } catch (e) {
-      return { settings: JSON.parse(JSON.stringify(DEFAULT_SETTINGS)), dates: {}, lastDraft: null, ui: {} };
+      const settings = JSON.parse(JSON.stringify(DEFAULT_SETTINGS));
+      settings.ruleConfig = normalizeRuleConfig(settings.ruleConfig, settings);
+      return { settings, dates: {}, lastDraft: null, ui: {} };
     }
   }
   function save() {
-    try { localStorage.setItem(STORAGE_KEY, JSON.stringify(store)); }
-    catch (e) { toast('本地存储失败，可能空间不足'); }
+    try {
+      const payload = JSON.stringify(store);
+      localStorage.setItem(STORAGE_KEY, payload);
+      lastStoreBytes = new Blob([payload]).size;
+      if (storageFailed) {
+        storageFailed = false;
+        const bar = document.getElementById('storage-error');
+        if (bar) bar.hidden = true;
+      }
+      return true;
+    } catch (e) {
+      storageFailed = true;
+      const bar = document.getElementById('storage-error');
+      if (bar) bar.hidden = false;
+      toast('本地存储失败，本次修改未保存，请导出备份或清理数据', true);
+      return false;
+    }
   }
   function normalizeDraft(raw) {
     const s = store.settings;
@@ -283,6 +415,7 @@
       ? raw.goals.slice()
       : (events.includes('ROAS3.0') ? [DEFAULT_ROAS_GOAL] : []);
     const products = Array.isArray(raw && raw.products) ? raw.products.filter(x => safeProducts.includes(x)) : [];
+    // 兼容旧草稿按事件分开存的 roasCount / uacCount；当前统一以 count 为准
     const oldCount = event === 'ROAS3.0' ? (raw && raw.roasCount) : (raw && raw.uacCount);
     const count = normalizeCount(raw && raw.count != null ? raw.count : oldCount, event);
     // 账户选择只在「按账户添加」模式下生效，并过滤掉已删除的账户/产品
@@ -300,10 +433,7 @@
       goals,
       addMode: normalizeAddMode(raw && raw.addMode),
       selectedAccounts,
-      // 保留旧字段兼容历史草稿/测试；当前统一以 count 为准
       count,
-      uacCount: count,
-      roasCount: count,
       configCollapsed: !!(raw && raw.configCollapsed)
     };
   }
@@ -326,7 +456,6 @@
           if (String(t.id).split('|').length <= 5) {
             t.id = `${t.product}|${t.country}|${t.event}|${t.goal || ''}|${acc.name}|1`;
           }
-          if (isAutoNote(t.note) || t.note === 'ALL' || t.note === 'PT') t.note = '';
         }
         changed = true;
       });
@@ -357,12 +486,17 @@
     return ok;
   }
   let toastTimer = null;
-  function toast(msg) {
+  let toastLockedUntil = 0;
+  // critical=true 的失败提示保留更久，且期间不被紧随其后的「已添加」成功提示覆盖
+  function toast(msg, critical) {
+    const now = Date.now();
+    if (!critical && now < toastLockedUntil) return;
     const el = document.getElementById('toast');
     el.textContent = msg;
     el.classList.add('show');
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => el.classList.remove('show'), 2200);
+    toastTimer = setTimeout(() => el.classList.remove('show'), critical ? 5000 : 2200);
+    if (critical) toastLockedUntil = now + 5000;
   }
   function downloadBlob(blob, filename) {
     const a = document.createElement('a');
@@ -404,7 +538,7 @@
       rec.restricted = { pathChecked: false, items: [] };
     }
     if (!Array.isArray(rec.restricted.items)) rec.restricted.items = [];
-    if (!rec.restricted.reportExtra) rec.restricted.reportExtra = { taskChecked: false, videoUpdated: false, text: '' };
+    if (!rec.restricted.reportExtra) rec.restricted.reportExtra = { videoUpdated: false, text: '' };
     return rec.restricted;
   }
   // 日报可选日期：所有有内容的日期 + 今天（自动跨天，无需先建 campaign）
@@ -447,8 +581,6 @@
     return b.number + diff;
   }
   function autoSuffix(date) { return '_处理' + processNoForDate(date); }
-  // 后缀固定：完全由基准与日期自动算出，不提供手动覆盖
-  function effectiveSuffix(date) { return autoSuffix(date); }
   // 某日期是当月第几个工作日（从1号数起，只算周一至周五）
   function rawWorkdayOfMonth(date) {
     const [y, m, d] = date.split('-').map(Number);
@@ -505,9 +637,46 @@
   function uacGapRules(date) {
     return eventGapRules('UAC2.5', date);
   }
-  // 断更产品名数组（兼容全选补建调用）
-  function uacGapProducts(date) {
-    return uacGapRules(date).map(g => g.product);
+  // 3.0 连续未添加：按「产品 × 国家」单独判断，不参与 UAC 断更口径
+  // 目标产品某方向连续 coverDays 天（含今天）都没有 ROAS3.0 任务，第 N 天给该方向补 coverCount 条
+  function coverSkipped(date, product) {
+    const rec = store.dates[date];
+    return !!(rec && rec.coverSkip && rec.coverSkip[product]);
+  }
+  function coverAddedToday(date, product) {
+    const rec = store.dates[date];
+    return !!(rec && rec.coverAdded && rec.coverAdded[product]);
+  }
+  // UAC 一键添加后的今日标记：断更 / 每日补建分别记，撤回添加时同步回退
+  function addedUacToday(date, product, kind) {
+    const rec = store.dates[date];
+    if (!rec) return false;
+    if (kind === 'gap') return !!(rec.gapAdded && rec.gapAdded[product]);
+    if (kind === 'daily') return !!(rec.dailyAdded && rec.dailyAdded[product]);
+    return !!((rec.gapAdded && rec.gapAdded[product]) || (rec.dailyAdded && rec.dailyAdded[product]));
+  }
+  function coverSkippedProducts(date) {
+    return ruleProducts().filter(p => coverSkipped(date, p));
+  }
+  function roasCoverRules(date) {
+    const cfg = ruleCfg();
+    const countries = ruleCountries();
+    const days = cfg.coverDays || 7;
+    const per = cfg.coverCount || 2;
+    const out = [];
+    ruleProducts().forEach(p => {
+      if (coverSkipped(date, p) || coverAddedToday(date, p)) return;
+      if (!(store.settings.accounts[p] || []).length) return;
+      const window = [];
+      for (let i = days - 1; i >= 0; i--) window.push(shiftDate(date, -i));
+      // 每个国家单独看：连续 7 天该方向都没有 ROAS3.0 即命中
+      const missing = countries.filter(c => window.every(d => !hasEventTask(d, 'ROAS3.0', p, c)));
+      if (!missing.length) return;
+      const plan = [];
+      missing.forEach(c => { for (let i = 0; i < per; i++) plan.push(c); });
+      out.push({ product: p, missing, plan, per, days });
+    });
+    return out;
   }
   // 某产品某天的 UAC2.5 任务条数：传国家则按该国统计，否则按所有监控国家统计
   function uacTaskCount(date, product, account, country) {
@@ -616,7 +785,7 @@
     if (rdp) { rdp.max = todayStr(); rdp.value = currentDate; }
     renderProcessBase();
     renderWorkdayBase();
-    const suffixValue = effectiveSuffix(currentDate);
+    const suffixValue = autoSuffix(currentDate);
     document.getElementById('handle-suffix-text').textContent = suffixValue;
     const suffixBtn = document.getElementById('handle-suffix');
     suffixBtn.dataset.copy = suffixValue;
@@ -658,6 +827,9 @@
     if (exist) exist.groups = groups;
     else r.items.push({ name, label, groups });
     document.getElementById('restricted-groups').value = '';
+    document.getElementById('restricted-account').value = '';
+    document.getElementById('account-search').value = '';
+    document.getElementById('account-panel').hidden = true;
     save();
     renderRestricted();
     renderHistory();
@@ -682,8 +854,8 @@
   }
   function setDate(dateStr, opts) {
     currentDate = dateStr;
-    // 从「历史记录 → 查看清单」进入时强制只读；过去与未来日期都只读，只有今天可编辑
-    readOnly = dateStr !== todayStr() || !!(opts && opts.viewOnly);
+    // 前一天可编辑到次日中午 12:00，12:00 起只读；「历史记录 → 查看清单」进入时强制只读
+    readOnly = isDateLocked(dateStr) || !!(opts && opts.viewOnly);
     // 日期选择器不允许选未来（与受限页/日报规则一致）
     const picker = document.getElementById('date-picker');
     if (picker) { picker.max = todayStr(); picker.value = dateStr; }
@@ -702,21 +874,24 @@
     renderList();
     renderRestricted();
     renderUacGapAlert();
-    // 日报文本随日期联动刷新（日期框已在上方同步为 dateStr）
+    renderRules();
+    // 日报文本与历史列表随日期联动刷新（日期框已在上方同步为 dateStr）
     if (typeof renderReport === 'function') renderReport();
+    renderHistory();
     applyReadOnly();
   }
   // 历史日期只读：禁用会改动数据的入口，顶部给出提示
   function applyReadOnly() {
     // 所有会写入数据的入口都随只读禁用：清单操作 + 配置区 + 受限表单
     const ids = ['head-check', 'generate-btn', 'undo-add', 'check-all', 'uncheck-all', 'clear-day', 'restricted-add',
-      'roas-count-minus', 'roas-count-plus', 'roas-count-input', 'goal-input', 'account-search', 'restricted-groups', 'clear-summary',
+      'goal-input', 'account-search', 'restricted-groups', 'clear-summary',
       'add-mode-chips', 'account-chips', 'build-account-chips', 'account-select-all', 'reset-config'];
     ids.forEach(id => {
       const el = document.getElementById(id);
       if (!el) return;
       el.disabled = readOnly || (id === 'undo-add' && undoStack.length === 0);
     });
+    syncUndoButtons();
     const badge = document.getElementById('readonly-badge');
     if (badge) badge.hidden = !readOnly;
     const hint = document.getElementById('config-readonly-hint');
@@ -724,6 +899,20 @@
   }
   function updateSidebarDate() {
     document.getElementById('side-today').textContent = `${todayStr()} ${weekdayOf(todayStr())}`;
+  }
+  // 跨天 / 中午 12:00 自动切换：页面长期开着时刷新只读状态与侧边栏日期，避免锁定期后继续写入
+  function checkDayRollover() {
+    const now = todayStr();
+    const cutoff = lockCutoffDate();
+    const dayChanged = now !== lastKnownToday;
+    const lockChanged = cutoff !== lastKnownLockCutoff;
+    if (!dayChanged && !lockChanged) return;
+    lastKnownToday = now;
+    lastKnownLockCutoff = cutoff;
+    closeLitPicker();
+    updateSidebarDate();
+    setDate(dayChanged ? now : currentDate);
+    toast(dayChanged ? '已进入 ' + now + '，已切换到新的一天' : '已过中午 12:00，前一天记录已锁定');
   }
 
   /* ---------------- 配置区 ---------------- */
@@ -818,9 +1007,7 @@
     const opts = countOptions(event);
     const accountMode = draft.addMode === 'account';
     const countLabel = document.getElementById('count-row-label');
-    const countHint = document.getElementById('count-row-hint');
     if (countLabel) countLabel.textContent = `${eventConfig(event).label} 创建条数`;
-    if (countHint) countHint.textContent = accountMode ? '每个账户 N 条' : '每个产品 × 国家共 N 条';
     // 条数按钮只写「N 条」，计算口径由左侧小字说明，避免重复备注
     renderChips('account-chips', opts.map(String), [String(draft.count)], null,
       v => `${v} 条`);
@@ -854,9 +1041,6 @@
 
     const roasOn = draft.events.some(e => eventConfig(e).needGoals);
     document.getElementById('goals-row').hidden = !roasOn;
-    // 旧 ROAS 输入框保留兼容，但当前条数统一由 account-chips 配置
-    document.getElementById('roas-count-row').hidden = true;
-    document.getElementById('roas-count-input').value = draft.count;
     renderGoalTags();
     renderQuickGoals();
     updatePreview();
@@ -1020,25 +1204,6 @@
     head.indeterminate = done > 0 && done < filtered.length;
     head.disabled = readOnly;
   }
-  // 账户 ID 已独立成列：把历史备注里自动填入的「新/旧」或账户 ID 清空；手写备注保留
-  // 纯数字（可带 -序号）视为自动值；其它文本视为用户手写，保留
-  function isAutoNote(note) {
-    return /^(?:[新旧](?:-\d)?|\d+(?:-\d+)?)$/.test(String(note || '').trim());
-  }
-  function upgradeNotes() {
-    let changed = false;
-    Object.keys(store.dates).forEach(d => {
-      const rec = store.dates[d];
-      if (!rec || !Array.isArray(rec.tasks)) return;
-      rec.tasks.forEach(t => {
-        if (isAutoNote(t.note)) { t.note = ''; changed = true; }
-      });
-    });
-    if (changed) save();
-  }
-  function refreshAutoNote(ex) {
-    if (ex && isAutoNote(ex.note)) ex.note = '';
-  }
   function newFirstAccountPool(accs) {
     const news = accs.filter(a => a.type === 'new');
     const olds = accs.filter(a => a.type === 'old');
@@ -1059,11 +1224,8 @@
   function goalsForEvent(e) {
     return eventConfig(e).needGoals ? (draft.goals.length ? draft.goals : ['']) : [''];
   }
-  function pushTask(tasks, known, task, existingById) {
-    if (known.has(task.id)) {
-      if (existingById && existingById[task.id]) refreshAutoNote(existingById[task.id]);
-      return false;
-    }
+  function pushTask(tasks, known, task) {
+    if (known.has(task.id)) return false;
     known.add(task.id);
     tasks.push(task);
     return true;
@@ -1079,19 +1241,15 @@
       const noAcc = draft.products.filter(p => !(store.settings.accounts[p] || []).length);
       if (noAcc.length) { toast(`${noAcc.join('/')} 未配置账户，请到设置页添加`); return; }
     }
+    const existingTotal = ((store.dates[currentDate] && store.dates[currentDate].tasks) || []).length;
+    const projected = existingTotal + previewCount();
+    if (projected > 2000) { toast(`预计新增后共 ${projected} 条，超过 2000 条上限，请缩小选择范围`); return; }
 
-    // 记录追加前的快照，供「撤回添加」恢复（含摘要堆积）
-    // 只在确实有新增时才覆盖快照：重复追加不应抹掉上一次有效追加的撤回点
-    const prevRec = store.dates[currentDate] || {};
-    const beforeSnapshot = {
-      date: currentDate,
-      tasks: JSON.parse(JSON.stringify(prevRec.tasks || [])),
-      summaryLog: JSON.parse(JSON.stringify(prevRec.summaryLog || []))
-    };
+    // 记录追加前的完整快照，供「撤回添加」恢复（含摘要与各类已添加标记）
+    // 只在确实有新增时才入栈：重复追加不应抹掉上一次有效追加的撤回点
+    const beforeSnapshot = snapshotDate(currentDate);
     const old = (store.dates[currentDate] && store.dates[currentDate].tasks) || [];
     const known = new Set(old.map(t => t.id));
-    const existingById = {};
-    old.forEach(t => { existingById[t.id] = t; });
     const tasks = old.slice();
     let added = 0;
 
@@ -1100,8 +1258,8 @@
       if (pushTask(tasks, known, {
         id, product: p, country: c, event: e, goal: g,
         account: acc.name, accountId: acc.id, accountType: acc.type, seq,
-        done: false, doneAt: null, note: ''
-      }, existingById)) added++;
+        done: false, doneAt: null
+      })) added++;
     };
 
     if (draft.addMode === 'account') {
@@ -1132,7 +1290,6 @@
                   ? parts.slice(0, 5).join('|')
                   : `${p}|${c}|${e}|${t.goal || ''}|${t.account || ''}`;
                 have[k] = (have[k] || 0) + 1;
-                refreshAutoNote(t);
               });
               goals.forEach(g => {
                 for (let i = 0; i < draft.count; i++) {
@@ -1162,7 +1319,7 @@
       });
     }
 
-    if (added > 0) undoStack.push(beforeSnapshot);
+    if (added > 0) pushUndo(beforeSnapshot);
     // 保留当天其它字段（受限记录 / 日报等），避免被覆盖
     const rec = store.dates[currentDate] || (store.dates[currentDate] = {});
     rec.draft = JSON.parse(JSON.stringify(draft));
@@ -1176,26 +1333,551 @@
     renderHistory();
     renderUacGapAlert();
     updateStorageHint();
-    const undoBtn = document.getElementById('undo-add');
-    if (undoBtn) undoBtn.disabled = undoStack.length === 0;
+    syncUndoButtons();
     toast(added ? `新增 ${added} 条，当前共 ${tasks.length} 条` : '没有新增项，这些 campaign 已存在；仍可继续撤回之前的追加');
   }
+  // 操作前快照：统一记录日期数据，覆盖添加 / 勾选 / 删除 / 清空
+  function snapshotDate(date) {
+    const rec = store.dates[date] || {};
+    return {
+      date,
+      tasks: JSON.parse(JSON.stringify(rec.tasks || [])),
+      summaryLog: JSON.parse(JSON.stringify(rec.summaryLog || [])),
+      ruleInput: JSON.parse(JSON.stringify(rec.ruleInput || {})),
+      coverAdded: JSON.parse(JSON.stringify(rec.coverAdded || {})),
+      gapAdded: JSON.parse(JSON.stringify(rec.gapAdded || {})),
+      dailyAdded: JSON.parse(JSON.stringify(rec.dailyAdded || {})),
+      addedBrief: JSON.parse(JSON.stringify(rec.addedBrief || {}))
+    };
+  }
+  function pushUndo(snap) {
+    undoStack.push(snap);
+    if (undoStack.length > 60) undoStack.shift();
+  }
+  function syncUndoButtons() {
+    const disabled = readOnly || undoStack.length === 0;
+    ['undo-add', 'gap-undo', 'list-undo', 'rules-undo'].forEach(id => {
+      const btn = document.getElementById(id);
+      if (btn) btn.disabled = disabled;
+    });
+  }
   function undoLastAdd() {
-    if (!undoStack.length) { toast('没有可撤回的添加'); return; }
+    if (readOnly) { toast('查看模式不能撤回，请点「今天」返回当天'); return; }
+    if (!undoStack.length) { toast('没有可撤回的操作'); return; }
     const snap = undoStack.pop();
-    if (!store.dates[snap.date]) store.dates[snap.date] = {};
-    store.dates[snap.date].tasks = JSON.parse(JSON.stringify(snap.tasks));
-    if (Array.isArray(snap.summaryLog)) store.dates[snap.date].summaryLog = JSON.parse(JSON.stringify(snap.summaryLog));
-    else delete store.dates[snap.date].summaryLog;
+    if (!store.dates[snap.date] || typeof store.dates[snap.date] !== 'object') store.dates[snap.date] = {};
+    const rec = store.dates[snap.date];
+    rec.tasks = JSON.parse(JSON.stringify(snap.tasks || []));
+    if (Array.isArray(snap.summaryLog)) rec.summaryLog = JSON.parse(JSON.stringify(snap.summaryLog));
+    else delete rec.summaryLog;
+    ['ruleInput', 'coverAdded', 'gapAdded', 'dailyAdded', 'addedBrief'].forEach(k => {
+      if (snap[k] && typeof snap[k] === 'object') rec[k] = JSON.parse(JSON.stringify(snap[k]));
+      else delete rec[k];
+    });
     save();
     if (snap.date === currentDate) {
-      renderConfig(); renderOverview(); renderList();
+      renderConfig(); renderOverview(); renderList(); renderRules();
     }
     renderHistory(); renderUacGapAlert(); updateStorageHint();
-    const undoBtn = document.getElementById('undo-add');
-    if (undoBtn) undoBtn.disabled = undoStack.length === 0;
+    syncUndoButtons();
     toast(undoStack.length ? `已撤回，还可撤回 ${undoStack.length} 步` : '已撤回至最初状态');
   }
+  /* ---------------- 规则加量 ---------------- */
+  function ruleCfg() {
+    if (!store.settings.ruleConfig) store.settings.ruleConfig = normalizeRuleConfig(null, store.settings);
+    return store.settings.ruleConfig;
+  }
+  const COUNTRY_ALIAS = {
+    ID: ['ID', '印尼', '印度尼西亚', 'indonesia'], BR: ['BR', '巴西', 'brazil'],
+    US: ['US', '美国', 'usa', 'unitedstates'], VN: ['VN', '越南', 'vietnam'],
+    TH: ['TH', '泰国', 'thailand']
+  };
+  function ruleCountries() {
+    const cfg = ruleCfg();
+    return (Array.isArray(cfg.countries) && cfg.countries.length) ? cfg.countries : WATCH_COUNTRIES.slice();
+  }
+  // 目标产品唯一数据源：UAC 断更、ROAS 规则1/2 与 3.0 连续未添加共用
+  function ruleProducts() { return (store.settings.monitorProducts || []).slice(); }
+  // 归一化国家代号/中文名；返回标准代号或 null
+  function normalizeCountry(token) {
+    const s = String(token == null ? '' : token).trim().toUpperCase().replace(/[\s()（）]/g, '');
+    if (!s) return null;
+    const keys = Object.keys(COUNTRY_ALIAS);
+    for (const c of keys) if (COUNTRY_ALIAS[c].some(a => a.toUpperCase() === s)) return c;
+    if (keys.includes(s)) return s;
+    return null;
+  }
+  // 从粘贴内容里找表头行：含「产品/账户 + 至少 2 个国家代号」即视为列定义
+  function detectHeader(lines) {
+    for (let i = 0; i < Math.min(lines.length, 4); i++) {
+      const cells = splitCells(lines[i]);
+      const codes = cells.map(normalizeCountry);
+      if (codes.filter(Boolean).length >= 2) return { index: i, codes };
+    }
+    return null;
+  }
+  function splitCells(line) {
+    return String(line || '').trim().split(/[\t,，\s]+/).filter(Boolean);
+  }
+  // 通用表格解析：返回 { kind: 'product'|'account', data: { key: { code: number } }, invalid: n }
+  // 默认列顺序 ID/BR/US/VN/TH；若有表头则按表头映射国家列
+  function parseRuleTable(text) {
+    const lines = String(text || '').split(/\r?\n/).filter(l => l.trim());
+    const header = detectHeader(lines);
+    // 表头第一列常是「产品/账号」标签，不对应国家；只取识别出的国家代号按顺序对齐数据列
+    const order = header ? header.codes.filter(Boolean) : ['ID', 'BR', 'US', 'VN', 'TH'];
+    const start = header ? header.index + 1 : 0;
+    const data = { product: {}, account: {} };
+    let invalid = 0;
+    lines.slice(start).forEach(line => {
+      const cells = splitCells(line);
+      if (cells.length < 2) return;
+      const key = cells[0];
+      const nums = cells.slice(1);
+      // 首列是产品代号 → product；否则按账户简称/全名 → account（后面在渲染时匹配账户）
+      const isProduct = /^[A-Z]{3,6}$/i.test(key) && ruleProducts().some(p => p.toUpperCase() === key.toUpperCase());
+      const bucket = isProduct ? data.product : data.account;
+      const obj = {};
+      let any = false;
+      nums.forEach((v, idx) => {
+        const code = order[idx];
+        if (!code) return;
+        const n = Number(String(v).replace(/[%％]/g, '').trim());
+        if (v !== '' && Number.isFinite(n)) { obj[code] = n; any = true; }
+        else if (v !== '' && !/^[-—/]$/.test(v)) invalid++;
+      });
+      if (any) {
+        const k = isProduct ? key.toUpperCase() : key;
+        bucket[k] = Object.assign(bucket[k] || {}, obj);
+      }
+    });
+    return { data, invalid, hadHeader: !!header };
+  }
+  // 规则视图用的全部产品（点亮矩阵铺开所有产品，不只负责产品）
+  function allRuleProducts() {
+    return (store.settings.products || []).slice();
+  }
+  const isTargetProduct = (p) => ruleProducts().includes(p);
+  // 单张点亮表：格子可手动点亮（ROI>50%），同时按粘贴的 3.0 条数自动给 <阈值 的格子标色
+  function renderRuleGrid() {
+    const wrap = document.getElementById('rules-lit-grid');
+    if (!wrap) return;
+    const input = ruleInputOf();
+    const cfg = ruleCfg();
+    const countries = ruleCountries();
+    const products = allRuleProducts();
+    if (!products.length) { wrap.innerHTML = '<p class="rules-empty">没有可用产品</p>'; return; }
+    let html = '<table class="rules-grid-table"><thead><tr><th>产品</th>' +
+      countries.map(c => `<th>${esc(c)}</th>`).join('') + '</tr></thead><tbody>';
+    products.forEach(p => {
+      const target = isTargetProduct(p);
+      html += `<tr><th title="${target ? '目标产品：加3.0+UAC' : '非目标产品：只加UAC'}">${esc(p)}${target ? '' : '<span class="non-target-mark" title="非目标产品">·UAC</span>'}</th>`;
+      countries.forEach(c => {
+        const key = p + '|' + c;
+        const cell = input.lit[key];
+        const on = !!(cell && cell.on);
+        const uac = cell && cell.uac ? cell.uac : 2;
+        const cnt = target ? input.counts[key] : undefined;
+        const hasCnt = Number.isFinite(Number(cnt)) && cnt !== '' && cnt != null;
+        const low = hasCnt && Number(cnt) < cfg.minCount;
+        const label = on ? '+' + uac : (low ? String(cnt) : '○');
+        const tips = [];
+        if (low) tips.push(`3.0 现有 ${cnt} 条 < ${cfg.minCount}（规则1）`);
+        else if (hasCnt) tips.push(`3.0 现有 ${cnt} 条`);
+        tips.push(on ? `已点亮，UAC +${uac} 条（点此改或取消）` : '点此点亮 = ROI 超 50%');
+        html += `<td><button type="button" class="lit-cell ${low ? 'lit-low' : ''} ${on ? 'lit-on' : ''} ${on ? 'lit-uac-' + uac : ''}" data-kind="lit" data-key="${esc(key)}" title="${esc(tips.join('；'))}">${esc(label)}</button></td>`;
+      });
+      html += '</tr>';
+    });
+    html += '</tbody></table>';
+    wrap.innerHTML = html;
+  }
+
+  // 解析粘贴的 3.0 条数表并给对应格子标色
+  function fillRuleFromPaste() {
+    if (readOnly) { toast('历史日期只读，无法解析'); return; }
+    const ta = document.getElementById('rules-counts-text');
+    const text = ta ? ta.value : '';
+    if (!text.trim()) { toast('请先粘贴表格内容'); return; }
+    const parsed = parseRuleTable(text);
+    const input = ruleInputOf();
+    const cfg = ruleCfg();
+    const countries = ruleCountries();
+    let filled = 0, low = 0;
+    Object.keys(parsed.data.product).forEach(token => {
+      const p = ruleProducts().find(x => x.toUpperCase() === token.toUpperCase());
+      if (!p) return;
+      const vals = parsed.data.product[token];
+      Object.keys(vals).forEach(c => {
+        if (!countries.includes(c)) return;
+        const key = p + '|' + c;
+        input.counts[key] = vals[c];
+        filled++;
+        if (Number(vals[c]) < cfg.minCount) low++;
+      });
+    });
+    save();
+    renderRuleGrid();
+    updateRulesPreview();
+    const box = document.getElementById('rules-paste-box');
+    const toggle = document.getElementById('rules-paste-toggle');
+    if (box) box.hidden = true;
+    if (toggle) toggle.textContent = '粘贴 3.0 数量';
+    toast(filled ? `已识别 ${filled} 格，其中 ${low} 格条数 < ${cfg.minCount} 已标色${parsed.invalid ? `（${parsed.invalid} 格无法识别已跳过）` : ''}` : '没识别到有效数据，请检查列顺序');
+  }
+  // 点亮格子：打开小弹窗选 UAC 条数（1/2）或取消点亮
+  let litPicker = null;
+  function openLitPicker(key, anchor) {
+    const input = ruleInputOf();
+    if (readOnly) { toast('历史日期只读，无法点亮'); return; }
+    closeLitPicker(); // 同一时刻只保留一个弹窗，点别的格子时替换旧的
+    const cell = input.lit[key];
+    const on = !!(cell && cell.on);
+    const cur = cell && cell.uac ? cell.uac : 2;
+    const close = () => { litPicker = null; document.getElementById('lit-picker')?.remove(); };
+    const box = document.createElement('div');
+    box.id = 'lit-picker';
+    box.className = 'lit-picker';
+    const [p, c] = key.split('|');
+    box.innerHTML = `<div class="lit-picker-title">${esc(p)} · ${esc(c)}</div>
+      <div class="lit-picker-row">
+        <button type="button" class="lit-opt ${on && cur === 1 ? 'active' : ''}" data-uac="1">1 条<span class="lit-opt-uac">UAC</span></button>
+        <button type="button" class="lit-opt ${on && cur === 2 ? 'active' : ''}" data-uac="2">2 条<span class="lit-opt-uac">UAC</span></button>
+      </div>
+      ${on ? '<button type="button" class="lit-cancel" id="lit-off">取消点亮</button>' : ''}`;
+    document.body.appendChild(box);
+    if (anchor) {
+      const r = anchor.getBoundingClientRect();
+      const left = Math.min(Math.max(8, r.left), Math.max(8, window.innerWidth - box.offsetWidth - 8));
+      // fixed 定位用视口坐标，不加 scrollY；下方放不下则翻到格子上方
+      const below = r.bottom + 6;
+      const top = below + box.offsetHeight > window.innerHeight - 8
+        ? Math.max(8, r.top - box.offsetHeight - 6)
+        : below;
+      box.style.left = left + 'px';
+      box.style.top = top + 'px';
+    }
+    litPicker = { key, close };
+    box.addEventListener('click', e => {
+      const opt = e.target.closest('.lit-opt');
+      if (opt) {
+        const uac = Number(opt.dataset.uac);
+        const inp = ruleInputOf();
+        inp.lit[key] = { on: true, uac };
+        save(); close(); renderRuleGrid(); updateRulesPreview();
+        toast(`${p} · ${c} 已点亮，UAC +${uac} 条`);
+        return;
+      }
+      if (e.target.closest('#lit-off')) {
+        const inp = ruleInputOf();
+        delete inp.lit[key];
+        save(); close(); renderRuleGrid(); updateRulesPreview();
+        toast(`已取消 ${p} · ${c} 点亮`);
+      }
+    });
+  }
+  function closeLitPicker() { if (litPicker) litPicker.close(); }
+
+  // 规则说明弹窗
+  function openRuleInfo(ruleType) {
+    const info = RULE_INFO[ruleType];
+    if (!info) return;
+    const old = document.getElementById('rule-info-pop');
+    if (old) old.remove();
+    const box = document.createElement('div');
+    box.id = 'rule-info-pop';
+    box.className = 'rule-info-pop';
+    box.innerHTML = `<div class="rule-info-title">${esc(info.name)} · ${esc(info.title)}</div>
+      <div class="rule-info-desc">${esc(info.desc)}</div>
+      <button type="button" class="rule-info-close" id="rule-info-close">知道了</button>`;
+    document.body.appendChild(box);
+    box.addEventListener('click', e => { if (e.target.closest('#rule-info-close') || e.target === box) box.remove(); });
+  }
+  // 建议清单遵循的三条规则；3.0 连续7天未添加、断更/每日补建走「待补提醒」独立面板
+  const RULE_INFO = {
+    r1: { name: '规则1', title: 'ROAS3.0 条数不足', desc: '目标产品某国家的 3.0 campaign 条数少于阈值（默认 5 条）时，补加到设定的条数（默认 2 条）。以产品为单位新增，优先用新账号搭建，多条时新旧交替；ID 用 GOAL-90，其余国家用 70/80。' },
+    r2: { name: '规则2', title: '点亮 → ROAS3.0 +1', desc: '点亮某产品×国家（代表该国 ROI 超 50%）且该产品是目标产品时，加 1 条 ROAS3.0，优先新账号。如果该产品国家同时命中规则1，则按规则1加 2 条，不叠加。非目标产品点亮只触发规则3、不加 3.0。' },
+    r3: { name: '规则3', title: '点亮 → UAC2.5', desc: '点亮的产品×国家，该产品下每个账户加 UAC2.5，条数由你点亮时选的 1 或 2 决定。UAC 作用于所有产品（不限目标产品）。' }
+  };
+  // 底部可展开的规则列表
+  function renderRuleDoc() {
+    const el = document.getElementById('rules-doc-list');
+    if (!el) return;
+    const cfg = ruleCfg();
+    const descOf = (r) => r.desc
+      .replace(/默认 5 条/, `默认 ${cfg.minCount} 条`)
+      .replace(/默认 2 条/, `默认 ${cfg.rule1Count} 条`);
+    el.innerHTML = Object.keys(RULE_INFO).map(k => {
+      const r = RULE_INFO[k];
+      return `<details class="rules-doc-item"><summary><span class="doc-rule-tag sug-rule ${k === 'r3' ? 'tag-uac' : 'tag-roas'}">${esc(r.name)}</span> ${esc(r.title)}</summary><p>${esc(descOf(r))}</p></details>`;
+    }).join('');
+  }
+  // 规则引擎：按规则1-3生成建议清单（规则4在「待补提醒」面板独立提醒）
+  function generateRuleSuggestions() {
+    if (readOnly) { toast('历史日期只读，无法生成建议'); return; }
+    const input = ruleInputOf();
+    const cfg = ruleCfg();
+    const target = ruleProducts();
+    if (!target.length) { toast('没有可用的目标产品'); return; }
+    const countries = ruleCountries();
+    const suggestions = [];
+    const seen = new Set();
+    // 当天任务里已经有的 campaign 直接不进建议清单，避免重复勾选/重复添加
+    const existingIds = new Set(((store.dates[currentDate] && store.dates[currentDate].tasks) || []).map(t => t.id));
+    const addSug = (s) => {
+      if (suggestions.length >= 1000) return;
+      const id = [s.product, s.country, s.event, s.goal, s.account, s.seq].join('|');
+      if (seen.has(id) || existingIds.has(id)) return;
+      seen.add(id);
+      suggestions.push(Object.assign({ id, checked: true, added: false }, s));
+    };
+    const goalsFor = (c) => c === 'ID' ? [cfg.goalID] : [cfg.goalA, cfg.goalB];
+    const used = {};
+    // 续号要避开今日清单已有 id 与本轮已生成 id，避免已有 seq=1 时漏建议 seq=2
+    const nextSeq = (p, c, e, g, accName) => {
+      const key = [p, c, e, g, accName].join('|');
+      let seq = (used[key] || 0) + 1;
+      while (seen.has(`${key}|${seq}`) || existingIds.has(`${key}|${seq}`)) seq++;
+      used[key] = seq;
+      return seq;
+    };
+
+    // 规则1/2/3：目标产品看条数+点亮；非目标产品只看点亮
+    allRuleProducts().forEach(p => {
+      const isTarget = isTargetProduct(p);
+      const accs = (store.settings.accounts[p] || []);
+      const pool = newFirstAccountPool(accs);
+      const litCountries = countries.filter(c => {
+        const cell = input.lit[p + '|' + c];
+        return !!(cell && cell.on);
+      });
+      countries.forEach(c => {
+        const cell = input.lit[p + '|' + c];
+        const lit = !!(cell && cell.on);
+        const uacN = cell && cell.uac === 1 ? 1 : 2;
+        const cnt = input.counts[p + '|' + c];
+        const low = isTarget && Number.isFinite(Number(cnt)) && Number(cnt) < cfg.minCount;
+
+        // 规则1（仅目标产品）：条数不足 → 加 N 条，优先新账号交替，目标按国家
+        if (low && pool.length) {
+          for (let i = 0; i < cfg.rule1Count; i++) {
+            const acc = pool[i % pool.length];
+            const goals = goalsFor(c);
+            const g = goals[i % goals.length];
+            addSug({
+              rule: '规则1', ruleType: 'r1',
+              product: p, country: c, event: 'ROAS3.0', goal: g,
+              account: acc.name, accountId: acc.id, accountType: acc.type,
+              seq: nextSeq(p, c, 'ROAS3.0', g, acc.name),
+              reason: `3.0 现有 ${cnt} 条 < ${cfg.minCount}，加 ${cfg.rule1Count} 条（优先新账号，多账号交替）`
+            });
+          }
+        } else if (isTarget && lit && pool.length) {
+          // 规则2（仅目标产品，且未命中规则1）：点亮 → 加 1 条 ROAS3.0，优先新账号
+          const acc = pool[0];
+          const g = goalsFor(c)[0];
+          for (let i = 0; i < cfg.rule2Count; i++) {
+            addSug({
+              rule: '规则2', ruleType: 'r2',
+              product: p, country: c, event: 'ROAS3.0', goal: g,
+              account: acc.name, accountId: acc.id, accountType: acc.type,
+              seq: nextSeq(p, c, 'ROAS3.0', g, acc.name),
+              reason: `点亮（ROI>50%）→ 优先新账号加 ${cfg.rule2Count} 条 3.0`
+            });
+          }
+        }
+
+        // 规则3（所有产品）：点亮 → 该产品每个账户加 UAC2.5，条数由点亮时选
+        if (lit) {
+          accs.forEach(acc => {
+            for (let i = 0; i < uacN; i++) {
+              addSug({
+                rule: '规则3', ruleType: 'r3',
+                product: p, country: c, event: 'UAC2.5', goal: '',
+                account: acc.name, accountId: acc.id, accountType: acc.type,
+                seq: nextSeq(p, c, 'UAC2.5', '', acc.name),
+                reason: `点亮（ROI>50%）→ 该账户 UAC +${uacN} 条${isTarget ? '' : '（非目标产品，只加 UAC）'}`
+              });
+            }
+          });
+        }
+      });
+    });
+
+    input.suggestions = suggestions;
+    input.generated = true;
+    input.parsedAt = new Date().toISOString();
+    save();
+    renderRuleSuggestions();
+    toast(suggestions.length ? `已生成 ${suggestions.length} 条建议，勾选后可一键添加` : '没有符合规则的条目');
+  }
+
+  function ruleStatParts() {
+    const input = ruleInputOf();
+    const out = { all: 0, r1: 0, r2: 0, r3: 0, checked: 0 };
+    input.suggestions.forEach(s => {
+      out.all++;
+      if (out[s.ruleType] != null) out[s.ruleType]++;
+      if (s.checked && !s.added && !s.existed) out.checked++;
+    });
+    return out;
+  }
+  function renderRuleSuggestions() {
+    const card = document.getElementById('rules-suggest-card');
+    const tbody = document.getElementById('rules-tbody');
+    if (!card || !tbody) return;
+    const input = ruleInputOf();
+    const list = input.suggestions;
+    card.hidden = !input.generated;
+    const stat = ruleStatParts();
+    const statEl = document.getElementById('rules-stat');
+    if (statEl) statEl.innerHTML = input.generated ? `共 <strong>${stat.all}</strong> 条` : '';
+    if (!input.generated) { tbody.innerHTML = ''; return; }
+    const accOf = (s) => (store.settings.accounts[s.product] || []).find(a => a.name === s.account);
+    const accLabel = (s) => {
+      const acc = accOf(s);
+      return acc ? esc(accountShortLabel(s.product, acc).replace(/[（(].*?[）)]/g, '')) : esc(s.account);
+    };
+    tbody.innerHTML = list.map((s, i) => {
+      const isUac = s.event === 'UAC2.5';
+      const cls = isUac ? 'sug-uac' : 'sug-roas';
+      const badge = isUac ? 'tag-uac' : 'tag-roas';
+      const info = RULE_INFO[s.ruleType] || { name: s.rule };
+      const acc = accOf(s);
+      const accType = s.accountType || (acc && acc.type) || '';
+      const typeBadge = accType
+        ? `<span class="acc-type ${accType === 'new' ? 'acc-new' : 'acc-old'}" title="${accType === 'new' ? '新账户 (ALL)' : '旧账户 (PT)'}">${accType === 'new' ? '新' : '旧'}</span>`
+        : '—';
+      const done = !!(s.added || s.existed);
+      const doneTip = s.existed && !s.added ? '今日清单中已存在，无需重复添加' : '已添加到今日清单';
+      return `<tr class="${cls} ${done ? 'sug-added' : ''}">
+        <td class="col-check"><input type="checkbox" class="sug-check" data-index="${i}" ${s.checked && !done ? 'checked' : ''} ${done || readOnly ? 'disabled' : ''} /></td>
+        <td><button type="button" class="sug-rule ${badge} rule-info-btn" data-rule="${esc(s.ruleType || 'r1')}" title="点开看规则说明">${esc(info.name)}</button></td>
+        <td><strong>${esc(s.product)}</strong></td>
+        <td>${esc(s.country)}</td>
+        <td><span class="sug-event ${s.event === 'UAC2.5' ? 'ev-uac' : 'ev-roas'}">${esc(s.event)}</span></td>
+        <td>${s.goal ? `<span class="${goalClass(s.goal)}">${esc(displayGoal(s.goal))}</span>` : '—'}</td>
+        <td class="account-cell" title="${esc(s.account)}">${accLabel(s)}${done ? ` <span class="sug-done" title="${doneTip}">已添加</span>` : ''}</td>
+        <td class="account-id-cell">${esc(s.accountId || (acc && acc.id) || '—')}</td>
+        <td>${typeBadge}</td>
+      </tr>`;
+    }).join('');
+    const head = document.getElementById('rules-head-check');
+    if (head) head.checked = stat.all > 0 && stat.checked === stat.all;
+    updateRulesPreview();
+  }
+  function updateRulesPreview() {
+    const addEl = document.getElementById('rules-add-preview');
+    const addBtn = document.getElementById('rules-add');
+    const stat = ruleStatParts();
+    if (addEl) addEl.textContent = stat.checked ? `本次添加 ${stat.checked} 条` : '';
+    if (addBtn) addBtn.disabled = readOnly || stat.checked === 0;
+    syncUndoButtons();
+  }
+  function setAllRuleSuggestions(checked) {
+    const input = ruleInputOf();
+    input.suggestions.forEach(s => { if (!s.added && !s.existed) s.checked = checked; });
+    save();
+    renderRuleSuggestions();
+  }
+  // 一键添加：把勾选建议写入今日任务，沿用去重/撤回/摘要
+  function addRuleSuggestions() {
+    if (readOnly) { toast('历史日期只读，无法添加'); return; }
+    const input = ruleInputOf();
+    const chosen = input.suggestions.filter(s => s.checked && !s.added);
+    if (!chosen.length) { toast('请至少勾选 1 条建议'); return; }
+    const noAcc = [...new Set(chosen.filter(s => !(store.settings.accounts[s.product] || []).some(a => a.name === s.account)).map(s => s.product))];
+    if (noAcc.length) { toast(`${noAcc.join('/')} 账户配置已变更，请到设置页核对`); return; }
+    if (chosen.length > 1000) { toast('单次最多添加 1000 条，请分批操作'); return; }
+    const oldTotal = ((store.dates[currentDate] && store.dates[currentDate].tasks) || []).length;
+    if (oldTotal + chosen.length > 2000) { toast('当天清单将超过 2000 条上限，请分批操作'); return; }
+
+    const beforeSnapshot = snapshotDate(currentDate);
+    const old = (store.dates[currentDate] && store.dates[currentDate].tasks) || [];
+    const known = new Set(old.map(t => t.id));
+    const tasks = old.slice();
+    let added = 0, existed = 0;
+    chosen.forEach(s => {
+      const id = [s.product, s.country, s.event, s.goal, s.account, s.seq].join('|');
+      const acc = (store.settings.accounts[s.product] || []).find(a => a.name === s.account) || { name: s.account, id: s.accountId, type: s.accountType };
+      if (pushTask(tasks, known, {
+        id, product: s.product, country: s.country, event: s.event, goal: s.goal,
+        account: acc.name, accountId: acc.id, accountType: acc.type, seq: s.seq,
+        done: false, doneAt: null
+      })) {
+        added++;
+        s.added = true;
+        s.checked = false;
+      } else {
+        existed++;
+        s.existed = true;
+        s.checked = false;
+      }
+    });
+    if (added > 0) {
+      pushUndo(beforeSnapshot);
+      const rec = store.dates[currentDate] || (store.dates[currentDate] = {});
+      rec.tasks = tasks;
+      const byRule = { r1: 0, r2: 0, r3: 0 };
+      chosen.forEach(s => { if (s.added && byRule[s.ruleType] != null) byRule[s.ruleType]++; });
+      const bits = [];
+      Object.keys(byRule).forEach(k => { if (byRule[k]) bits.push(`规则${k.slice(1)} ${byRule[k]}`); });
+      pushSummaryLog(currentDate, `规则加量 · ${bits.join(' / ')}`, added);
+    }
+    save();
+    renderRuleSuggestions();
+    renderConfig(); renderOverview(); renderList(); renderHistory(); renderUacGapAlert();
+    updateStorageHint();
+    syncUndoButtons();
+    toast(added
+      ? (existed ? `已添加 ${added} 条，另有 ${existed} 条已存在并标为已添加` : `已添加 ${added} 条 campaign`)
+      : `这些 campaign 已存在，已标为已添加（共 ${existed} 条）`);
+  }
+  function clearRuleInput() {
+    if (readOnly) { toast('历史日期只读，无法清空'); return; }
+    if (!window.confirm('清空本日录入数据与建议清单？（不影响已添加到清单的 campaign）')) return;
+    const input = emptyRuleInput();
+    store.dates[currentDate] = store.dates[currentDate] || {};
+    store.dates[currentDate].ruleInput = input;
+    const countsTa = document.getElementById('rules-counts-text');
+    if (countsTa) countsTa.value = '';
+    closeLitPicker();
+    save();
+    renderRuleGrid();
+    renderRuleSuggestions();
+    updateRulesPreview();
+    toast('录入已清空');
+  }
+  function renderRules() {
+    const input = ruleInputOf();
+    renderRuleDoc();
+    renderRuleGrid();
+    renderRuleSuggestions();
+    updateRulesPreview();
+    // 版本自检：点亮表容器存在但没渲染出格子 → 说明加载了旧版 JS，提示强制刷新
+    const litWrap = document.getElementById('rules-lit-grid');
+    const warn = document.getElementById('version-warn');
+    if (warn) warn.hidden = !(litWrap && litWrap.querySelector('table') && !litWrap.querySelector('.lit-cell'));
+    const ids = ['rules-prev', 'rules-today', 'rules-date-picker', 'rules-clear-input', 'rules-paste-toggle', 'rules-parse-counts',
+      'rules-generate', 'rules-check-all', 'rules-uncheck-all', 'rules-add'];
+    ids.forEach(id => {
+      const el = document.getElementById(id);
+      if (el) el.disabled = readOnly;
+    });
+    const picker = document.getElementById('rules-date-picker');
+    if (picker) { picker.max = todayStr(); picker.value = currentDate; }
+    const banner = document.getElementById('rules-readonly');
+    if (banner) banner.hidden = !readOnly;
+    const hint = document.getElementById('rules-input-readonly-hint');
+    if (hint) hint.hidden = !readOnly;
+    document.querySelectorAll('.lit-cell').forEach(el => { el.disabled = readOnly; });
+    if (readOnly) {
+      closeLitPicker();
+      const box = document.getElementById('rules-paste-box');
+      if (box) box.hidden = true;
+    }
+  }
+
   function csvCell(v) {
     const s = String(v == null ? '' : v);
     return /[",\r\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
@@ -1215,11 +1897,47 @@
   }
 
   /* ---------------- 历史 ---------------- */
+  // 日报同款单组描述：ROAS3.0 → 目标 + 创建条数；UAC2.5 → 账户数 × 每账户条数
+  function formatTaskGroup(cts) {
+    const roas = cts.filter(t => t.event === 'ROAS3.0');
+    const uac = cts.filter(t => t.event === 'UAC2.5');
+    const parts = [];
+    if (roas.length) {
+      const targets = [...new Set(roas.map(t => displayGoal(t.goal)).filter(Boolean))]
+        .sort((a, b) => parseFloat(a) - parseFloat(b));
+      parts.push(`ROAS3.0+${roas.length}` + (targets.length ? ` G${targets.join('/')}` : ''));
+    }
+    if (uac.length) {
+      const accounts = [...new Set(uac.map(t => t.account).filter(Boolean))];
+      const perAccount = Math.max.apply(null, uac.map(t => Number(t.seq) || 1));
+      parts.push(`UAC2.5+${accounts.length}*${perAccount}`);
+    }
+    return parts.join('、');
+  }
+  // 把一键添加的任务按日报口径合并相同配置的国家：ID/BR/US/VN/TH (UAC2.5+1*1)
+  function formatAddedTasks(tasks) {
+    const byCountry = {};
+    tasks.forEach(t => { (byCountry[t.country] = byCountry[t.country] || []).push(t); });
+    const groups = {};
+    const order = [];
+    store.settings.countries.forEach(c => {
+      if (!byCountry[c]) return;
+      const desc = formatTaskGroup(byCountry[c]);
+      if (!groups[desc]) { groups[desc] = []; order.push(desc); }
+      groups[desc].push(c);
+    });
+    return order.map(desc => `${groups[desc].join('/')} (${desc})`).join('、');
+  }
+  function recordAddedBrief(rec, product, event, tasks) {
+    const text = formatAddedTasks(tasks);
+    if (!text) return;
+    rec.addedBrief = Object.assign({}, rec.addedBrief);
+    const key = `${product}|${event}`;
+    rec.addedBrief[key] = rec.addedBrief[key] ? `${rec.addedBrief[key]}；${text}` : text;
+  }
   // 生成某天日报：按产品分类，相同配置的国家合并成一行（参照用户既有格式）
-  // ROAS3.0 → 目标 + 创建条数；UAC2.5 → 账户数 × 每账户条数
   function buildReportText(date) {
-    const rec = store.dates[date];
-    const done = rec && Array.isArray(rec.tasks) ? rec.tasks.filter(t => t.done) : [];
+    const done = activeTasks(date).filter(t => t.done);
     const [y, m, d] = date.split('-').map(Number);
     const countryOrder = store.settings.countries;
     const r = ensureRes(date);
@@ -1255,14 +1973,14 @@
             .sort((a, b) => parseFloat(a) - parseFloat(b));
           const accounts = [...new Set(roas.map(t => t.account).filter(Boolean))];
           addGroup('R|' + targets.join(',') + '|' + accounts.length + '|' + roas.length,
-            `ROAS3.0+${roas.length} G${targets.join('/')}`, c);
+            formatTaskGroup(roas), c);
         }
         const uac = cts.filter(t => t.event === 'UAC2.5');
         if (uac.length) {
           const accounts = [...new Set(uac.map(t => t.account).filter(Boolean))];
           const perAccount = Math.max.apply(null, uac.map(t => Number(t.seq) || 1));
           addGroup('U|' + accounts.length + '|' + perAccount,
-            `UAC2.5+${accounts.length}*${perAccount}`, c);
+            formatTaskGroup(uac), c);
         }
       });
 
@@ -1279,7 +1997,7 @@
     });
 
     // 受限处理板块
-    const suffix = effectiveSuffix(date);
+    const suffix = autoSuffix(date);
     if (r.items.length || (suffix && suffix.trim())) {
       lines.push('');
       lines.push('受限处理：');
@@ -1300,7 +2018,7 @@
     const d = arguments[0] || draft;
     const countries = (d.countries || []).join('/');
     if (!countries || !d.events || !d.events.length) return '';
-    const count = Number(d.count != null ? d.count : (d.uacCount || d.roasCount || 1));
+    const count = Number(d.count != null ? d.count : 1);
     const bits = d.events.map(e => {
       const cfg = eventConfig(e);
       if (!cfg.needGoals) return `${cfg.label} - ${d.addMode === 'account' ? '每账户' : '每产品×国家'}${count}条`;
@@ -1364,7 +2082,7 @@
       stack.hidden = !log.length;
     }
     const clearBtn = document.getElementById('clear-summary');
-    if (clearBtn) clearBtn.hidden = !log.length;
+    if (clearBtn) { clearBtn.hidden = !log.length; clearBtn.disabled = readOnly; }
     el.hidden = !text && !log.length;
   }
   // 一键清除历史摘要：只清摘要、不动任务；同步清掉撤回栈中该日期的摘要快照，避免撤回后旧摘要复活
@@ -1397,12 +2115,11 @@
     const r = date ? ensureRes(date) : null;
     document.getElementById('report-path-checked').checked = !!(r && r.pathChecked);
     const extra = (r && r.reportExtra) || {};
-    document.getElementById('report-task-checked').checked = !!extra.taskChecked;
     document.getElementById('report-video-updated').checked = !!extra.videoUpdated;
     document.getElementById('report-extra').value = extra.text || '';
-    // 历史日期的日报字段也只读（path 勾选在 history 页按日期锁）
-    const ro = !!(date && date < todayStr());
-    ['report-path-checked', 'report-task-checked', 'report-video-updated', 'report-extra'].forEach(id => {
+    // 锁定日期的日报字段只读（前一天在次日 12:00 后锁定）
+    const ro = isDateLocked(date);
+    ['report-path-checked', 'report-video-updated', 'report-extra'].forEach(id => {
       document.getElementById(id).disabled = ro;
     });
   }
@@ -1423,7 +2140,7 @@
       const pct = tasks.length ? Math.round(done / tasks.length * 100) : 0;
       const uac = tasks.filter(t => t.event === 'UAC2.5');
       const roas = tasks.filter(t => t.event === 'ROAS3.0');
-      const isPast = d < todayStr();
+      const isPast = isDateLocked(d);
       return `<div class="history-item" data-date="${esc(d)}">
         <div class="hi-date">${esc(d)} <span class="hi-week">${weekdayOf(d)}</span>${isPast ? '<span class="hi-readonly">已归档</span>' : ''}</div>
         <div class="hi-bar">
@@ -1505,6 +2222,164 @@
     renderManagers(); renderConfig(); updateStorageHint();
     toast('已删除账户');
   }
+  /* ---------------- 广告账户批量粘贴识别 ---------------- */
+  // 支持 Excel / 在线表格复制（Tab 分隔）、CSV / 空格分隔；只取 产品简称、广告账户名称、广告账户ID、新旧 四列
+  function splitPasteLine(line) {
+    const s = String(line || '').trim();
+    if (!s) return [];
+    if (s.indexOf('\t') >= 0) return s.split('\t').map(x => x.trim());
+    if (s.indexOf('|') >= 0) return s.split('|').map(x => x.trim());
+    return s.split(/[,，]|\s+/).filter(Boolean);
+  }
+  function detectAccountHeader(cells) {
+    const idx = { product: -1, name: -1, id: -1, type: -1 };
+    cells.forEach((c, i) => {
+      const s = String(c || '').trim();
+      if (/账户\s*id|account\s*id|^id$/i.test(s)) idx.id = i;
+      else if (/广告账户名称|账户名称|账户名|account\s*name/i.test(s)) idx.name = i;
+      else if (/产品|product/i.test(s)) idx.product = i;
+      else if (/新旧|类型|type/i.test(s)) idx.type = i;
+    });
+    const hits = ['product', 'name', 'id', 'type'].filter(k => idx[k] >= 0).length;
+    return hits >= 2 ? idx : null;
+  }
+  function inferAccountColumns(rows) {
+    if (!rows.length) return { id: -1, type: -1, product: -1, name: -1 };
+    const n = Math.max(...rows.map(r => r.length));
+    const score = Array.from({ length: n }, () => ({ digit: 0, type: 0, code: 0, name: 0 }));
+    rows.forEach(r => {
+      r.forEach((cell, i) => {
+        const s = String(cell || '').trim();
+        if (!s) return;
+        if (/^\d{5,15}$/.test(s)) score[i].digit++;
+        if (/^(?:PT|ALL|新|旧)/i.test(s) || /[（(](?:新|旧)[）)]/.test(s)) score[i].type++;
+        if (/^[A-Z]{2,6}$/.test(s)) score[i].code++;
+        if (s.includes('_') || s.length >= 12) score[i].name++;
+      });
+    });
+    const best = (field) => {
+      let bi = -1, bv = 0;
+      score.forEach((sc, i) => { if (sc[field] > bv) { bv = sc[field]; bi = i; } });
+      return bv > 0 ? bi : -1;
+    };
+    return { id: best('digit'), type: best('type'), product: best('code'), name: best('name') };
+  }
+  function normPasteType(v) {
+    const s = String(v || '').trim().toUpperCase();
+    if (/旧|OLD|PT/.test(s)) return 'old';
+    return 'new'; // 新 / ALL，或未注明时与手填表单一致默认新账号
+  }
+  function parseAccountPaste(text) {
+    const lines = String(text || '').split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+    if (!lines.length) return { rows: [], invalid: 0 };
+    const cells = lines.map(splitPasteLine).filter(r => r.length >= 2);
+    if (!cells.length) return { rows: [], invalid: lines.length };
+    let header = null, start = 0;
+    for (let i = 0; i < Math.min(cells.length, 3); i++) {
+      const h = detectAccountHeader(cells[i]);
+      if (h) { header = h; start = i + 1; break; }
+    }
+    const cols = header || inferAccountColumns(cells.slice(start, start + 10));
+    const sampleLen = cells[start] ? cells[start].length : 0;
+    if (!header && cols.name < 0 && cols.id < 0) {
+      // 兜底列序：5 列 = 产品|代理商|名称|ID|新旧，4 列 = 产品|名称|ID|新旧
+      if (sampleLen >= 5) Object.assign(cols, { product: 0, name: 2, id: 3, type: 4 });
+      else if (sampleLen === 4) Object.assign(cols, { product: 0, name: 1, id: 2, type: 3 });
+    }
+    const knownProducts = store.settings.products || [];
+    const rows = [];
+    let invalid = 0;
+    cells.slice(start).forEach(raw => {
+      if (rows.length >= 2000) return;
+      const at = (i) => (i >= 0 && i < raw.length ? raw[i].trim() : '');
+      let product = at(cols.product).toUpperCase();
+      const name = at(cols.name);
+      const id = at(cols.id);
+      const type = normPasteType(at(cols.type));
+      if (!product && name) {
+        const hit = knownProducts.find(p => name.toUpperCase().split(/[^A-Z0-9]+/).includes(p.toUpperCase()));
+        if (hit) product = hit.toUpperCase();
+      }
+      if (!/^[A-Z0-9]{2,8}$/.test(product) || !name) { invalid++; return; }
+      rows.push({ product, name, id, type });
+    });
+    return { rows, invalid };
+  }
+  function bulkPasteState() {
+    const parsed = parseAccountPaste(document.getElementById('bulk-paste-text').value);
+    const existingProducts = store.settings.products || [];
+    const newProducts = [];
+    const seen = new Set();
+    let add = 0, dup = 0;
+    parsed.rows.forEach(r => {
+      if (!existingProducts.includes(r.product) && !newProducts.includes(r.product)) newProducts.push(r.product);
+      const key = accountKey(r.product, r.name);
+      const exists = (store.settings.accounts[r.product] || []).some(a => a.name === r.name) || seen.has(key);
+      if (exists) dup++; else { add++; seen.add(key); }
+    });
+    return { parsed, newProducts, add, dup };
+  }
+  function renderBulkPastePreview() {
+    const statusEl = document.getElementById('bulk-paste-status');
+    const prevEl = document.getElementById('bulk-paste-preview');
+    const confirmBtn = document.getElementById('bulk-paste-confirm');
+    const st = bulkPasteState();
+    const { rows, invalid } = st.parsed;
+    if (!rows.length) {
+      statusEl.textContent = '未识别到有效账户' + (invalid ? `（跳过 ${invalid} 行）` : '');
+      prevEl.innerHTML = '';
+      confirmBtn.disabled = true;
+      return;
+    }
+    statusEl.textContent = `识别 ${rows.length} 行 · 新增 ${st.add} · 重复跳过 ${st.dup} · 无效 ${invalid}` +
+      (st.newProducts.length ? ` · 自动补产品：${st.newProducts.join('、')}` : '');
+    const seen = new Set();
+    const shown = rows.slice(0, 100);
+    prevEl.innerHTML = '<table class="bulk-preview-table"><thead><tr><th>产品</th><th>账户名称</th><th>账户ID</th><th>新旧</th><th>状态</th></tr></thead><tbody>' +
+      shown.map(r => {
+        const key = accountKey(r.product, r.name);
+        const exists = (store.settings.accounts[r.product] || []).some(a => a.name === r.name) || seen.has(key);
+        seen.add(key);
+        return `<tr><td>${esc(r.product)}</td><td title="${esc(r.name)}">${esc(r.name)}</td><td>${esc(r.id)}</td><td>${r.type === 'new' ? '新' : '旧'}</td><td class="${exists ? 'bulk-dup' : 'bulk-new'}">${exists ? '重复跳过' : '待新增'}</td></tr>`;
+      }).join('') +
+      '</tbody></table>' + (rows.length > shown.length ? `<div class="hint">仅预览前 100 行，共 ${rows.length} 行</div>` : '');
+    confirmBtn.disabled = st.add === 0;
+  }
+  function openBulkPaste() {
+    const modal = document.getElementById('bulk-paste-modal');
+    if (!modal) return;
+    const ta = document.getElementById('bulk-paste-text');
+    ta.value = '';
+    renderBulkPastePreview();
+    modal.hidden = false;
+    ta.focus();
+  }
+  function closeBulkPaste() {
+    const modal = document.getElementById('bulk-paste-modal');
+    if (modal) modal.hidden = true;
+  }
+  function confirmBulkPaste() {
+    const st = bulkPasteState();
+    if (!st.add) { toast('没有可新增的账户'); return; }
+    st.newProducts.forEach(p => {
+      if (!store.settings.products.includes(p)) store.settings.products.push(p);
+      if (!Array.isArray(store.settings.accounts[p])) store.settings.accounts[p] = [];
+    });
+    let added = 0;
+    st.parsed.rows.forEach(r => {
+      const accs = store.settings.accounts[r.product] || (store.settings.accounts[r.product] = []);
+      if (accs.some(a => a.name === r.name)) return;
+      accs.push({ name: r.name, id: r.id, type: r.type });
+      added++;
+    });
+    save();
+    draft = normalizeDraft(draft);
+    closeBulkPaste();
+    renderConfig(); populateFilters(); renderManagers(); renderHistory(); updateStorageHint();
+    toast(`已导入 ${added} 个账户` + (st.dup ? `，跳过重复 ${st.dup} 个` : '') +
+      (st.parsed.invalid ? `，无效 ${st.parsed.invalid} 行` : '') +
+      (st.newProducts.length ? `，新增产品 ${st.newProducts.join('、')}` : ''));
+  }
   function renderManagers() {
     renderManager('manager-products', 'products');
     renderManager('manager-countries', 'countries');
@@ -1550,9 +2425,82 @@
     const countries = store.settings.countries || [];
     renderChips('monitor-country-chips', countries, watchCountries());
   }
-  // 近 4 天 UAC 建记录网格：按「监控国家已建数 / 监控国家总数」显示，点格子看国家明细
+  // 某天某产品某事件的各国条数与目标（用于 7 天建记录格子与明细）
+  function eventCountryDetail(date, product, event, watch) {
+    const rec = store.dates[date];
+    const tasks = (rec && Array.isArray(rec.tasks)) ? rec.tasks : [];
+    return watch.map(c => {
+      const list = tasks.filter(t => t.product === product && t.event === event && t.country === c);
+      const goals = [...new Set(list.map(t => t.goal).filter(Boolean))];
+      return { c, n: list.length, goals };
+    });
+  }
+  // 今天列「需要补什么」文案：不列已建国家，只写不用补 / 需补方向条数
+  function todayNeedText(date, product, event) {
+    if (event === 'UAC2.5') {
+      const dailyOff = dailySkipped(date, product);
+      const gapOff = gapSkipped(date, product);
+      const parts = [];
+      const g = uacGapRules(date).find(x => x.product === product);
+      if (g) {
+        const missing = g.countries.filter(c => !hasUacTask(date, product, c));
+        if (missing.length) parts.push(missing.length === 1 ? `${missing[0]} 1条` : `${missing.join('/')} 各1条`);
+      }
+      const d = dailyOff ? null : dailyMissing(date).find(x => x.product === product);
+      if (d) d.rules.forEach(r => parts.push(`${r.country} ${r.per}条`));
+      if (parts.length) return '补 ' + parts.join('、');
+      if (dailyOff || gapOff) return '已顺延';
+      return addedUacToday(date, product) ? '已添加' : '不用补';
+    }
+    if (coverAddedToday(date, product)) return '已添加';
+    if (coverSkipped(date, product)) return '已顺延';
+    const c = roasCoverRules(date).find(x => x.product === product);
+    if (!c) return '不用补';
+    return c.missing.length === 1
+      ? `补 ${c.missing[0]} ${c.per}条`
+      : `补 ${c.missing.join('/')} 各${c.per}条`;
+  }
+  function addedBriefText(date, product, event) {
+    const rec = store.dates[date];
+    return (rec && isPlainObject(rec.addedBrief) && rec.addedBrief[`${product}|${event}`]) || '';
+  }
+  // 今天列点格子后的原因说明：写清楚为什么不用补 / 为什么要补 / 补了什么
+  function todayNeedReason(date, product, event) {
+    const cfg = ruleCfg();
+    if (event === 'UAC2.5') {
+      const dailyOff = dailySkipped(date, product);
+      const gapOff = gapSkipped(date, product);
+      const reasons = [];
+      const g = uacGapRules(date).find(x => x.product === product);
+      if (g) {
+        const missing = g.countries.filter(c => !hasUacTask(date, product, c));
+        if (missing.length) reasons.push(`${missing.join('/')} 近 4 天无 UAC2.5，每方向补 1 条`);
+      }
+      const d = dailyOff ? null : dailyMissing(date).find(x => x.product === product);
+      if (d) d.rules.forEach(r => {
+        const have = Math.min(...r.accounts.map(a => a.have));
+        reasons.push(`每日补建 ${r.country} 每账户 ${r.per} 条，现有 ${have} 条`);
+      });
+      if (reasons.length) return `${date} · ${product} · UAC：${reasons.join('；')}（优先新账号）`;
+      if (dailyOff || gapOff) return `${date} · ${product} · UAC：今日提醒已顺延一天，所以不用补`;
+      const brief = addedBriefText(date, product, 'UAC2.5');
+      if (brief) return `${date} · ${product} · UAC：已添加 ${brief}`;
+      if (addedUacToday(date, product)) return `${date} · ${product} · UAC：已一键添加补齐，今天不用再补`;
+      return `${date} · ${product} · UAC：无断更方向、无每日补建缺口，所以不用补`;
+    }
+    const days = cfg.coverDays || 7;
+    const per = cfg.coverCount || 2;
+    const briefRoas = addedBriefText(date, product, 'ROAS3.0');
+    if (briefRoas) return `${date} · ${product} · 3.0：已添加 ${briefRoas}`;
+    if (coverAddedToday(date, product)) return `${date} · ${product} · 3.0：已按「连续 ${days} 天未添加」一键添加过，今天不用再补`;
+    if (coverSkipped(date, product)) return `${date} · ${product} · 3.0：今日提醒已顺延一天，所以不用补`;
+    const c = roasCoverRules(date).find(x => x.product === product);
+    if (c) return `${date} · ${product} · 3.0：${c.missing.join('/')} 方向连续 ${days} 天未添加 ROAS3.0，按规则各补 ${per} 条（优先新账号）`;
+    return `${date} · ${product} · 3.0：近 ${days} 天每个方向都至少添加过 1 次 ROAS3.0，所以不用补`;
+  }
+  // 近 7 天建记录网格：历史列列已建国家，今天列显示「不用补 / 需补什么」；点今天格看原因，点历史格看明细
   function renderUacGrid(date) {
-    const days = [3, 2, 1, 0].map(i => shiftDate(date, -i));
+    const days = [6, 5, 4, 3, 2, 1, 0].map(i => shiftDate(date, -i));
     const rules = dailyBuildRules();
     const products = [];
     (store.settings.monitorProducts || []).forEach(p => { if (!products.includes(p)) products.push(p); });
@@ -1560,113 +2508,187 @@
     if (!products.length) return '';
     const watch = watchCountries();
     const headCells = days.map((d, i) =>
-      `<th class="${i === 3 ? 'is-today' : ''}">${i === 3 ? '今天<br>' : ''}${esc(d.slice(5).replace('-', '/'))}</th>`).join('');
-    const rows = products.map(p => {
+      `<th class="${i === 6 ? 'is-today' : ''}">${i === 6 ? '今天<br>' : ''}${esc(d.slice(5).replace('-', '/'))}</th>`).join('');
+    const evs = [{ key: 'UAC2.5', label: 'UAC' }, { key: 'ROAS3.0', label: '3.0' }];
+    const fmtDetail = (ev, x) => `${x.c} ${x.n}条${ev.key === 'ROAS3.0' && x.goals.length ? '(' + x.goals.join('/') + ')' : ''}`;
+    const rows = products.map(p => evs.map((ev, ei) => {
       const cells = days.map((d, i) => {
-        const detail = watch.map(c => ({ c, n: uacTaskCount(d, p, null, c) }));
-        const built = detail.filter(x => x.n > 0).length;
-        const isToday = i === 3;
-        const skipped = isToday && dailySkipped(date, p);
-        const active = !!(gridDetail && gridDetail.date === d && gridDetail.product === p);
-        let cls = built ? 'done' : 'empty';
-        let label = built ? `✓ ${built}/${watch.length}国` : '—';
-        if (skipped) { cls = 'skipped'; label = '已顺延'; }
-        const title = detail.map(x => `${x.c} ${x.n}条`).join('、');
-        return `<td class="uac-cell ${cls} ${isToday ? 'is-today' : ''} ${active ? 'is-active' : ''}"
-          data-date="${d}" data-product="${esc(p)}"
-          title="${esc(d)} ${esc(p)}：${esc(title)}（监控国家 ${built}/${watch.length}）">${label}</td>`;
+        const detail = eventCountryDetail(d, p, ev.key, watch);
+        const built = detail.filter(x => x.n > 0);
+        const isToday = i === 6;
+        const active = !!(gridDetail && gridDetail.date === d && gridDetail.product === p && gridDetail.event === ev.key);
+        let cls = built.length ? 'done' : 'empty';
+        let label = built.length === watch.length ? `全${watch.length}国`
+          : built.length ? built.map(x => x.c).join(' ') : '—';
+        if (isToday) {
+          label = todayNeedText(date, p, ev.key);
+          cls = label.startsWith('补 ') ? 'need'
+            : label === '已添加' ? 'added'
+            : label === '已顺延' ? 'skipped' : 'noneed';
+        }
+        const title = detail.map(x => fmtDetail(ev, x)).join('、');
+        return `<td class="uac-cell ev-${ev.key === 'UAC2.5' ? 'uac' : 'roas'} ${cls} ${isToday ? 'is-today' : ''} ${active ? 'is-active' : ''}"
+          data-date="${d}" data-product="${esc(p)}" data-event="${ev.key}"
+          title="${esc(d)} ${esc(p)} ${ev.label}：${esc(title)}（监控国家 ${built.length}/${watch.length}）">${esc(label)}</td>`;
       }).join('');
-      return `<tr><th>${esc(p)}</th>${cells}</tr>`;
-    }).join('');
+      return `<tr>${ei === 0 ? `<th rowspan="2">${esc(p)}</th>` : ''}<th class="uac-ev-label ${ev.key === 'UAC2.5' ? 'ev-uac' : 'ev-roas'}">${ev.label}</th>${cells}</tr>`;
+    }).join('')).join('');
     let detailHtml = '';
     if (gridDetail) {
-      const x = watch.map(c => `${c} ${uacTaskCount(gridDetail.date, gridDetail.product, null, c)}条`).join('、');
-      const built = watch.filter(c => uacTaskCount(gridDetail.date, gridDetail.product, null, c) > 0).length;
-      detailHtml = `<div class="uac-grid-detail">${esc(gridDetail.date)} · ${esc(gridDetail.product)}：${esc(x)}（监控国家 ${built}/${watch.length}）</div>`;
+      const ev = evs.find(x => x.key === gridDetail.event) || evs[0];
+      const text = gridDetail.date === date
+        ? todayNeedReason(date, gridDetail.product, ev.key)
+        : (() => {
+            const detail = eventCountryDetail(gridDetail.date, gridDetail.product, ev.key, watch);
+            const x = detail.map(d => fmtDetail(ev, d)).join('、');
+            const built = detail.filter(d => d.n > 0).length;
+            return `${gridDetail.date} · ${gridDetail.product} · ${ev.label}：${x}（监控国家 ${built}/${watch.length}）`;
+          })();
+      detailHtml = `<div class="uac-grid-detail">${esc(text)}</div>`;
     }
     return `<div class="uac-grid-wrap">
-        <div class="uac-grid-title">近 4 天 UAC 建记录 <span>✓ x/y国 = 监控国家已建数 · 点格子看明细</span></div>
-        <table class="uac-grid"><thead><tr><th>产品</th>${headCells}</tr></thead><tbody>${rows}</tbody></table>
+        <div class="uac-grid-title">近 7 天建记录 <span>历史为已建国家 · 今天列显示需补什么 · 点今天格看原因，点历史格看明细</span></div>
+        <table class="uac-grid"><thead><tr><th>产品</th><th>事件</th>${headCells}</tr></thead><tbody>${rows}</tbody></table>
         ${detailHtml}
       </div>`;
   }
-  // 顶部常驻徽标 + 可展开面板：展开状态持久化；待补项 + 四天建记录，刷新后不会「看起来没了」
+  // 待补提醒：规则加量页头部徽标 + 独立面板（断更排查 / 每日补建，按以前的模式一键添加或顺延）
   function renderUacGapAlert() {
-    const el = document.getElementById('uac-gap-alert');
-    const toggle = document.getElementById('gap-toggle');
-    const badge = document.getElementById('gap-badge');
-    const gapRules = uacGapRules(currentDate);
-    const gaps = gapRules.map(g => g.product);
+    const gaps = uacGapRules(currentDate);
     const daily = dailyMissing(currentDate);
-    const configuredProducts = [];
-    dailyBuildRules().forEach(r => { if (!configuredProducts.includes(r.product)) configuredProducts.push(r.product); });
-    const skippedProducts = configuredProducts.filter(p => dailySkipped(currentDate, p));
-    const gapSkippedProducts = (store.settings.monitorProducts || []).filter(p => gapSkipped(currentDate, p) && !skippedProducts.includes(p));
-    const n = gaps.length + daily.length;
-    if (badge) {
-      badge.textContent = n || '✓';
-      badge.classList.toggle('ok', n === 0);
-      badge.hidden = false;
-    }
-    if (toggle) {
-      toggle.classList.toggle('has-gap', n > 0);
-      toggle.setAttribute('aria-expanded', String(gapExpanded));
-      toggle.title = n ? `${n} 项今日待补（断更 / 每日补建），点击查看` : '今日无待补项，点击查看建记录';
-    }
-    if (!gapExpanded) { el.hidden = true; el.innerHTML = ''; return; }
+    const covers = roasCoverRules(currentDate);
+    const n = gaps.length + daily.length + covers.length;
+    [['rules-gap-toggle', 'rules-gap-badge']].forEach(([tid, bid]) => {
+      const toggle = document.getElementById(tid);
+      const badge = document.getElementById(bid);
+      if (badge) {
+        badge.textContent = n || '✓';
+        badge.classList.toggle('ok', n === 0);
+        badge.hidden = false;
+      }
+      if (toggle) {
+        toggle.classList.toggle('has-gap', n > 0);
+        toggle.setAttribute('aria-expanded', gapExpanded ? 'true' : 'false');
+        toggle.title = n ? `${n} 项今日待补（3.0 未添加 / UAC 断更 / 每日补建），点此${gapExpanded ? '收起' : '展开'}提醒面板` : '今日无待补项';
+      }
+    });
+    const el = document.getElementById('uac-gap-alert');
+    if (!el) return;
+    el.hidden = !gapExpanded;
+    if (!gapExpanded) return;
 
-    const head = `<div class="uac-alert-head">
-        <div class="uac-alert-title">UAC 断更排查 · ${esc(currentDate)}</div>
-        <button class="uac-alert-close" id="uac-alert-close" title="收起面板（随时可再点开）" type="button">×</button>
-      </div>`;
-    const parts = [];
-    if (!n) {
-      parts.push(`<div class="uac-alert-sub uac-gap-ok">今日无待补项，建记录齐全。下方是近 4 天建记录。</div>`);
+    const rows = [];
+    covers.forEach(c => {
+      const planText = c.missing.length === 1
+        ? `${c.missing[0]} 补 ${c.per} 条`
+        : `${c.missing.join('/')} 各补 ${c.per} 条`;
+      rows.push(`<div class="uac-gap-row roas-cover-row">
+        <div class="uac-gap-name">${esc(c.product)} 3.0 未添加</div>
+        <div class="uac-gap-desc">连续 ${c.days} 天未添加 ROAS3.0 · ${esc(planText)}（优先新账号）</div>
+        <button type="button" class="btn btn-ghost btn-sm cover-skip" data-product="${esc(c.product)}" ${readOnly ? 'disabled' : ''}>顺延一天</button>
+        <button type="button" class="btn btn-primary btn-sm cover-add" data-product="${esc(c.product)}" ${readOnly ? 'disabled' : ''}>一键添加</button>
+      </div>`);
+    });
+    gaps.forEach(g => {
+      const missing = g.countries.filter(c => !hasUacTask(currentDate, g.product, c));
+      if (!missing.length) return;
+      rows.push(`<div class="uac-gap-row">
+        <div class="uac-gap-name">${esc(g.product)} 断更</div>
+        <div class="uac-gap-desc">断更国家 · ${esc(missing.join('/'))} · 每国 1 条（优先新账号）</div>
+        <button type="button" class="btn btn-ghost btn-sm gap-skip" data-product="${esc(g.product)}" ${readOnly ? 'disabled' : ''}>顺延一天</button>
+        <button type="button" class="btn btn-primary btn-sm uac-gap-add" data-product="${esc(g.product)}" ${readOnly ? 'disabled' : ''}>一键添加</button>
+      </div>`);
+    });
+    daily.forEach(d => {
+      const detail = d.rules.map(r => `${r.country} ${r.per}条`).join('、');
+      rows.push(`<div class="uac-gap-row">
+        <div class="uac-gap-name">${esc(d.product)} 每日补建</div>
+        <div class="uac-gap-desc">${esc(detail)} · 每账户补齐</div>
+        <button type="button" class="btn btn-ghost btn-sm daily-skip" data-product="${esc(d.product)}" ${readOnly ? 'disabled' : ''}>顺延一天</button>
+        <button type="button" class="btn btn-primary btn-sm daily-add" data-product="${esc(d.product)}" ${readOnly ? 'disabled' : ''}>一键添加</button>
+      </div>`);
+    });
+    const skippedGap = (store.settings.monitorProducts || []).filter(p => gapSkipped(currentDate, p));
+    const skippedDaily = [];
+    dailyBuildRules().forEach(r => { if (!skippedDaily.includes(r.product) && dailySkipped(currentDate, r.product)) skippedDaily.push(r.product); });
+    const skippedCover = coverSkippedProducts(currentDate);
+    const restore = []
+      .concat(skippedCover.map(p => `<span class="uac-gap-foot-hint">${esc(p)} 3.0 未添加提醒已顺延一天</span><button type="button" class="btn btn-ghost btn-sm cover-restore" data-product="${esc(p)}" ${readOnly ? 'disabled' : ''}>恢复</button>`))
+      .concat(skippedDaily.map(p => `<span class="uac-gap-foot-hint">${esc(p)} 每日补建已顺延一天</span><button type="button" class="btn btn-ghost btn-sm daily-restore" data-product="${esc(p)}" ${readOnly ? 'disabled' : ''}>恢复</button>`))
+      .concat(skippedGap.map(p => `<span class="uac-gap-foot-hint">${esc(p)} 断更提醒已顺延一天</span><button type="button" class="btn btn-ghost btn-sm gap-restore" data-product="${esc(p)}" ${readOnly ? 'disabled' : ''}>恢复</button>`))
+      .join('');
+    el.innerHTML = `<div class="uac-alert-head">
+        <div class="uac-alert-title">待补提醒${n ? ` · ${n} 项` : ''}</div>
+        <div class="uac-alert-head-actions">
+          <button type="button" class="btn btn-ghost btn-sm gap-undo" id="gap-undo" title="撤回最近一次添加" ${readOnly || !undoStack.length ? 'disabled' : ''}>↩ 撤回添加</button>
+          <button type="button" class="uac-alert-close" id="uac-alert-close" title="收起">×</button>
+        </div>
+      </div>
+      ${renderUacGrid(currentDate)}
+      ${n ? '' : '<div class="uac-alert-sub uac-gap-ok">今日无待补项</div>'}
+      ${rows.length ? `<div class="uac-gap-list">${rows.join('')}</div>` : ''}
+      ${restore ? `<div class="uac-gap-foot">${restore}</div>` : ''}`;
+  }
+  // 3.0 连续未添加一键补建：每个命中方向各补 2 条 ROAS3.0（优先新账号，ID=90 / 其余 70/80），可撤回
+  function addRoasCover(product) {
+    if (readOnly) { toast('历史日期只读，请切回今天再补建'); return; }
+    const target = roasCoverRules(currentDate).find(x => x.product === product);
+    if (!target) { toast('该产品暂无 3.0 未添加提醒，或今日已添加'); return; }
+    const pool = newFirstAccountPool(store.settings.accounts[product] || []);
+    if (!pool.length) { toast(`${product} 未配置账户，请到设置页添加`); return; }
+    const beforeSnapshot = snapshotDate(currentDate);
+    const rec = store.dates[currentDate] || (store.dates[currentDate] = {});
+    const tasks = Array.isArray(rec.tasks) ? rec.tasks : (rec.tasks = []);
+    const known = new Set(tasks.map(t => t.id));
+    const used = {};
+    tasks.forEach(t => {
+      const key = [t.product, t.country, t.event, t.goal, t.account].join('|');
+      used[key] = Math.max(used[key] || 0, Number(t.seq) || 0);
+    });
+    let added = 0;
+    const addedTasks = [];
+    const cfg = ruleCfg();
+    const pos = {};
+    target.plan.forEach((c) => {
+      const idx = pos[c] || 0;
+      pos[c] = idx + 1;
+      const acc = pool[idx % pool.length];
+      const goals = c === 'ID' ? [cfg.goalID] : [cfg.goalA, cfg.goalB];
+      const g = goals[idx % goals.length];
+      const key = [product, c, 'ROAS3.0', g, acc.name].join('|');
+      used[key] = (used[key] || 0) + 1;
+      const seq = used[key];
+      const id = `${product}|${c}|ROAS3.0|${g}|${acc.name}|${seq}`;
+      const task = {
+        id, product, country: c, event: 'ROAS3.0', goal: g,
+        account: acc.name, accountId: acc.id, accountType: acc.type, seq,
+        done: false, doneAt: null
+      };
+      if (pushTask(tasks, known, task)) { added++; addedTasks.push(task); }
+    });
+    if (added > 0) {
+      pushUndo(beforeSnapshot);
+      rec.coverAdded = Object.assign({}, rec.coverAdded, { [product]: true });
+      recordAddedBrief(rec, product, 'ROAS3.0', addedTasks);
+      pushSummaryLog(currentDate, `${product} - 3.0连续${target.days}天未添加 - ${target.missing.map(c => c + '方向' + target.per + '条').join('/')} 补${added}条(优先新账号)`, added);
     }
-    if (gapRules.length) {
-      const rows = gapRules.map(g => {
-        const missing = g.countries.filter(c => !hasUacTask(currentDate, g.product, c));
-        if (!missing.length) return '';
-        return `<div class="uac-gap-row">
-          <div class="uac-gap-name">${esc(g.product)}</div>
-          <div class="uac-gap-desc">断更国家 · ${esc(missing.join('/'))} · 每国 1 条 <span class="uac-gap-count">优先新账号</span></div>
-          <button type="button" class="btn btn-ghost btn-sm gap-skip" data-product="${esc(g.product)}">顺延一天</button>
-          <button type="button" class="btn btn-primary btn-sm uac-gap-add" data-product="${esc(g.product)}">一键添加</button>
-        </div>`;
-      }).filter(Boolean).join('');
-      if (rows) parts.push(`<div class="uac-alert-sub">以下产品部分国家连续 3 天缺 UAC，点「一键添加」只补缺的国家（每国 1 条）：</div>
-        <div class="uac-gap-list">${rows}</div>`);
-    }
-    if (daily.length) {
-      const rows = daily.map(d => {
-        const ruleText = d.rules.map(r => `${r.country} ${r.per}条`).join('、');
-        return `<div class="uac-gap-row">
-          <div class="uac-gap-name">${esc(d.product)}</div>
-          <div class="uac-gap-desc">每日补建 · ${esc(ruleText)} · 每账户</div>
-          <button type="button" class="btn btn-ghost btn-sm daily-skip" data-product="${esc(d.product)}">顺延一天</button>
-          <button type="button" class="btn btn-primary btn-sm daily-add" data-product="${esc(d.product)}">一键添加</button>
-        </div>`;
-      }).join('');
-      parts.push(`<div class="uac-gap-list">${rows}</div>`);
-    }
-    const skippedRows = [];
-    skippedProducts.forEach(p => skippedRows.push(`<div class="uac-gap-row daily-skipped-row">
-        <div class="uac-gap-name">${esc(p)}</div>
-        <div class="uac-gap-desc">每日补建已顺延一天，明天自动恢复</div>
-        <button type="button" class="btn btn-ghost btn-sm daily-restore" data-product="${esc(p)}">恢复</button>
-      </div>`));
-    gapSkippedProducts.forEach(p => skippedRows.push(`<div class="uac-gap-row daily-skipped-row">
-        <div class="uac-gap-name">${esc(p)}</div>
-        <div class="uac-gap-desc">断更提醒已顺延一天，明天自动恢复</div>
-        <button type="button" class="btn btn-ghost btn-sm gap-restore" data-product="${esc(p)}">恢复</button>
-      </div>`));
-    if (skippedRows.length) parts.push(`<div class="uac-gap-list">${skippedRows.join('')}</div>`);
-    parts.push(renderUacGrid(currentDate));
-    if (gaps.length) {
-      parts.push(`<div class="uac-gap-foot"><button type="button" class="btn btn-ghost btn-sm" id="uac-gap-add-all">断更项全部添加</button></div>`);
-    }
-    el.innerHTML = head + parts.join('');
-    el.hidden = false;
+    save();
+    renderConfigSummary();
+    renderOverview(); renderList(); renderHistory(); renderUacGapAlert(); updateStorageHint();
+    syncUndoButtons();
+    toast(added ? `已添加 ${added} 条 ${product} ROAS3.0 任务` : '这些任务已存在，无需重复添加');
+  }
+  // 3.0 未集齐顺延：按产品+日期独立保存，与 UAC 断更 / 每日补建顺延互不影响
+  function skipCoverToday(product, skip) {
+    if (readOnly) { toast('历史日期只读，不能修改提醒'); return; }
+    if (!ruleProducts().includes(product)) return;
+    const rec = store.dates[currentDate] || (store.dates[currentDate] = {});
+    rec.coverSkip = Object.assign({}, rec.coverSkip);
+    if (skip) rec.coverSkip[product] = true;
+    else delete rec.coverSkip[product];
+    save();
+    renderUacGapAlert(); updateStorageHint();
+    toast(skip ? `已将 ${product} 3.0 未添加提醒顺延一天，明天自动恢复` : `已恢复 ${product} 3.0 未添加提醒`);
   }
   // 断更一键补建：只补该产品断更的国家，每国 1 条，账号优先「新」(无新账号才用旧账号)
   function addMissedUac(products) {
@@ -1676,16 +2698,12 @@
       g.countries.some(c => !hasUacTask(currentDate, g.product, c)));
     if (!targets.length) { toast('这些产品暂无断更国家，或还没配置账户'); return; }
     // 追加前快照，纳入撤回栈：一键补建也可逐步回退
-    const prevRec = store.dates[currentDate] || {};
-    const beforeSnapshot = {
-      date: currentDate,
-      tasks: JSON.parse(JSON.stringify(prevRec.tasks || [])),
-      summaryLog: JSON.parse(JSON.stringify(prevRec.summaryLog || []))
-    };
+    const beforeSnapshot = snapshotDate(currentDate);
     const rec = store.dates[currentDate] || (store.dates[currentDate] = {});
     const tasks = Array.isArray(rec.tasks) ? rec.tasks : (rec.tasks = []);
     const known = new Set(tasks.map(t => t.id));
     let added = 0;
+    const addedByProduct = {};
     targets.forEach(g => {
       const accs = store.settings.accounts[g.product] || [];
       const acc = accs.find(a => a.type === 'new') || accs[0];
@@ -1694,41 +2712,41 @@
         const id = `${g.product}|${c}|UAC2.5||${acc.name}|1`;
         if (known.has(id)) return;
         known.add(id);
-        tasks.push({
+        const task = {
           id, product: g.product, country: c, event: 'UAC2.5', goal: '',
           account: acc.name, accountId: acc.id, accountType: acc.type, seq: 1,
-          done: false, doneAt: null, note: ''
-        });
+          done: false, doneAt: null
+        };
+        tasks.push(task);
+        (addedByProduct[g.product] = addedByProduct[g.product] || []).push(task);
         added++;
       });
     });
     if (added > 0) {
-      undoStack.push(beforeSnapshot);
+      pushUndo(beforeSnapshot);
+      rec.gapAdded = Object.assign({}, rec.gapAdded);
+      targets.forEach(g => { rec.gapAdded[g.product] = true; });
+      Object.keys(addedByProduct).forEach(p => recordAddedBrief(rec, p, 'UAC2.5', addedByProduct[p]));
       const countryText = targets.map(g => `${g.product}:${g.countries.join('/')}`).join(' ');
       pushSummaryLog(currentDate, `${countryText} - UAC2.5 - 每国1条(优先新账号)`, added);
     }
     save();
     renderConfigSummary();
     renderOverview(); renderList(); renderHistory(); renderUacGapAlert(); updateStorageHint();
-    const undoBtn = document.getElementById('undo-add');
-    if (undoBtn) undoBtn.disabled = undoStack.length === 0;
-    toast(added ? `已补建 ${added} 条 UAC 任务` : '这些任务已存在，无需重复添加');
+    syncUndoButtons();
+    toast(added ? `已添加 ${added} 条 UAC 任务` : '这些任务已存在，无需重复添加');
   }
   // 每日补建：按该产品各「国家规则」补齐每账户 N 条，可撤回；顺延一天按产品+日期保存
   function addDailyBuild(product) {
     const target = dailyMissing(currentDate).find(d => d.product === product);
     if (!target) { toast('该产品的每日补建已建够或今日已顺延'); return; }
     if (readOnly) { toast('历史日期只读，请切回今天再补建'); return; }
-    const prevRec = store.dates[currentDate] || {};
-    const beforeSnapshot = {
-      date: currentDate,
-      tasks: JSON.parse(JSON.stringify(prevRec.tasks || [])),
-      summaryLog: JSON.parse(JSON.stringify(prevRec.summaryLog || []))
-    };
+    const beforeSnapshot = snapshotDate(currentDate);
     const rec = store.dates[currentDate] || (store.dates[currentDate] = {});
     const tasks = Array.isArray(rec.tasks) ? rec.tasks : (rec.tasks = []);
     const known = new Set(tasks.map(t => t.id));
     let added = 0;
+    const addedTasks = [];
     target.rules.forEach(rule => {
       rule.accounts.forEach(m => {
         let need = m.need - m.have;
@@ -1736,26 +2754,29 @@
           const id = `${product}|${rule.country}|UAC2.5||${m.name}|${seq}`;
           if (known.has(id)) continue;
           known.add(id);
-          tasks.push({
+          const task = {
             id, product, country: rule.country, event: 'UAC2.5', goal: '',
             account: m.name, accountId: m.id, accountType: m.type, seq,
-            done: false, doneAt: null, note: ''
-          });
+            done: false, doneAt: null
+          };
+          tasks.push(task);
+          addedTasks.push(task);
           added++; need--;
         }
       });
     });
     if (added > 0) {
-      undoStack.push(beforeSnapshot);
+      pushUndo(beforeSnapshot);
+      rec.dailyAdded = Object.assign({}, rec.dailyAdded, { [product]: true });
+      recordAddedBrief(rec, product, 'UAC2.5', addedTasks);
       const ruleText = target.rules.map(r => `${r.country}${r.per}条`).join('、');
       pushSummaryLog(currentDate, `${product} - 每日${ruleText} - UAC2.5`, added);
     }
     save();
     renderConfigSummary();
     renderOverview(); renderList(); renderHistory(); renderUacGapAlert(); updateStorageHint();
-    const undoBtn = document.getElementById('undo-add');
-    if (undoBtn) undoBtn.disabled = undoStack.length === 0;
-    toast(added ? `已补建 ${added} 条 ${product} 每日任务` : '这些任务已存在，无需重复添加');
+    syncUndoButtons();
+    toast(added ? `已添加 ${added} 条 ${product} 每日任务` : '这些任务已存在，无需重复添加');
   }
   function skipDailyToday(product, skip) {
     if (readOnly) { toast('历史日期只读，不能修改提醒'); return; }
@@ -1806,70 +2827,113 @@
     save();
     draft = normalizeDraft(draft);
     renderConfig(); populateFilters(); renderManagers(); renderHistory(); updateStorageHint();
+    if (key === 'products') { renderUacGapAlert(); renderRules(); }
     toast('已添加 ' + displayGoal(value));
+  }
+  // 删除产品/国家时同步清理各日期录入、建议与顺延/已添加标记，避免同名重建后旧状态复活
+  function purgeDateRefs(opts) {
+    Object.keys(store.dates).forEach(d => {
+      const rec = store.dates[d];
+      if (!isPlainObject(rec)) return;
+      if (opts.product) {
+        ['dailySkip', 'gapSkip', 'coverSkip', 'gapAdded', 'dailyAdded', 'coverAdded'].forEach(k => {
+          if (isPlainObject(rec[k])) delete rec[k][opts.product];
+        });
+      }
+      if (isPlainObject(rec.ruleInput)) {
+        const inp = rec.ruleInput;
+        ['counts', 'lit'].forEach(k => {
+          if (!isPlainObject(inp[k])) return;
+          Object.keys(inp[k]).forEach(cellKey => {
+            const parts = splitBuildKey(cellKey);
+            if (!parts) return;
+            if (opts.product && parts.product === opts.product) delete inp[k][cellKey];
+            if (opts.country && parts.country === opts.country) delete inp[k][cellKey];
+          });
+        });
+        if (Array.isArray(inp.suggestions)) {
+          inp.suggestions = inp.suggestions.filter(s =>
+            isPlainObject(s) && !(opts.product && s.product === opts.product) && !(opts.country && s.country === opts.country));
+        }
+      }
+    });
   }
   function removeSetting(key, value) {
     store.settings[key] = store.settings[key].filter(x => x !== value);
+    const db = dailyBuildMap();
     if (key === 'products') {
       delete store.settings.accounts[value];
-      const db = dailyBuildMap();
       Object.keys(db).forEach(k => { const parts = splitBuildKey(k); if (parts && parts.product === value) delete db[k]; });
-      store.settings.dailyBuild = db;
       store.settings.monitorProducts = (store.settings.monitorProducts || []).filter(p => p !== value);
+      purgeDateRefs({ product: value });
+    } else if (key === 'countries') {
+      Object.keys(db).forEach(k => { const parts = splitBuildKey(k); if (parts && parts.country === value) delete db[k]; });
+      store.settings.monitorCountries = (store.settings.monitorCountries || []).filter(c => c !== value);
+      ruleCfg().countries = (ruleCfg().countries || []).filter(c => c !== value);
+      purgeDateRefs({ country: value });
     }
+    store.settings.dailyBuild = db;
     save();
     draft = normalizeDraft(draft);
     markDraft();
     renderConfig(); populateFilters(); renderManagers(); renderHistory(); updateStorageHint();
+    if (key === 'products') { renderUacGapAlert(); renderRules(); }
     toast('已移除 ' + displayGoal(value));
   }
   function updateStorageHint() {
-    const bytes = new Blob([JSON.stringify(store)]).size;
-    document.getElementById('storage-hint').textContent =
+    const bytes = lastStoreBytes == null ? new Blob([JSON.stringify(store)]).size : lastStoreBytes;
+    const hint = document.getElementById('storage-hint');
+    if (hint) hint.textContent =
       `当前占用约 ${(bytes / 1024).toFixed(1)} KB · 数据仅存于本机浏览器，不会上传`;
   }
 
   /* ---------------- 事件绑定 ---------------- */
   function bindEvents() {
-    // UAC 断更排查：顶部徽标切换面板（展开状态持久化）/ 一键补建 / 每日补建 / 顺延一天（断更与每日各自独立）
-    document.getElementById('gap-toggle').addEventListener('click', () => {
-      gapExpanded = !gapExpanded;
+    function setGapExpanded(open) {
+      gapExpanded = !!open;
       store.ui = store.ui || {};
       store.ui.gapExpanded = gapExpanded;
       save();
       renderUacGapAlert();
-    });
-    document.getElementById('uac-gap-alert').addEventListener('click', e => {
-      if (e.target.closest('#uac-alert-close')) {
-        gapExpanded = false;
-        store.ui = store.ui || {};
-        store.ui.gapExpanded = false;
-        save();
-        renderUacGapAlert();
-        return;
+      if (gapExpanded) {
+        const el = document.getElementById('uac-gap-alert');
+        if (el && typeof el.scrollIntoView === 'function') el.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
       }
-      const one = e.target.closest('.uac-gap-add');
-      if (one) { addMissedUac([one.dataset.product]); return; }
-      if (e.target.closest('#uac-gap-add-all')) {
-        addMissedUac(uacGapProducts(currentDate));
-        return;
-      }
-      const gapSkip = e.target.closest('.gap-skip');
-      if (gapSkip) { skipGapToday(gapSkip.dataset.product, true); return; }
-      const gapRestore = e.target.closest('.gap-restore');
-      if (gapRestore) { skipGapToday(gapRestore.dataset.product, false); return; }
-      const dailyAdd = e.target.closest('.daily-add');
-      if (dailyAdd) { addDailyBuild(dailyAdd.dataset.product); return; }
-      const dailySkip = e.target.closest('.daily-skip');
-      if (dailySkip) { skipDailyToday(dailySkip.dataset.product, true); return; }
-      const dailyRestore = e.target.closest('.daily-restore');
-      if (dailyRestore) { skipDailyToday(dailyRestore.dataset.product, false); return; }
+    }
+    // 规则加量页「待补提醒」：展开/收起待补面板
+    const rulesGapToggle = document.getElementById('rules-gap-toggle');
+    if (rulesGapToggle) rulesGapToggle.addEventListener('click', () => setGapExpanded(!gapExpanded));
+    // 待补面板：断更一键补建 / 顺延 / 恢复 / 近四天网格明细
+    const gapAlert = document.getElementById('uac-gap-alert');
+    if (gapAlert) gapAlert.addEventListener('click', e => {
+      if (e.target.closest('#uac-alert-close')) { setGapExpanded(false); return; }
+      if (e.target.closest('#gap-undo')) { undoLastAdd(); return; }
       const cell = e.target.closest('.uac-cell');
       if (cell) {
-        const d = cell.dataset.date, p = cell.dataset.product;
-        gridDetail = (gridDetail && gridDetail.date === d && gridDetail.product === p) ? null : { date: d, product: p };
+        const d = cell.dataset.date, p = cell.dataset.product, ev = cell.dataset.event;
+        gridDetail = (gridDetail && gridDetail.date === d && gridDetail.product === p && gridDetail.event === ev)
+          ? null : { date: d, product: p, event: ev };
         renderUacGapAlert();
+        return;
       }
+      const coverAdd = e.target.closest('.cover-add');
+      if (coverAdd) { addRoasCover(coverAdd.dataset.product); return; }
+      const gapAdd = e.target.closest('.uac-gap-add');
+      if (gapAdd) { addMissedUac([gapAdd.dataset.product]); return; }
+      const dailyAdd = e.target.closest('.daily-add');
+      if (dailyAdd) { addDailyBuild(dailyAdd.dataset.product); return; }
+      const coverSkipBtn = e.target.closest('.cover-skip');
+      if (coverSkipBtn) { skipCoverToday(coverSkipBtn.dataset.product, true); return; }
+      const gapSkipBtn = e.target.closest('.gap-skip');
+      if (gapSkipBtn) { skipGapToday(gapSkipBtn.dataset.product, true); return; }
+      const dailySkipBtn = e.target.closest('.daily-skip');
+      if (dailySkipBtn) { skipDailyToday(dailySkipBtn.dataset.product, true); return; }
+      const coverRestore = e.target.closest('.cover-restore');
+      if (coverRestore) { skipCoverToday(coverRestore.dataset.product, false); return; }
+      const gapRestore = e.target.closest('.gap-restore');
+      if (gapRestore) { skipGapToday(gapRestore.dataset.product, false); return; }
+      const dailyRestore = e.target.closest('.daily-restore');
+      if (dailyRestore) { skipDailyToday(dailyRestore.dataset.product, false); return; }
     });
     document.querySelectorAll('.nav-item').forEach(b => b.addEventListener('click', () => switchView(b.dataset.view)));
     document.getElementById('btn-today').addEventListener('click', () => setDate(todayStr()));
@@ -1881,6 +2945,53 @@
     document.getElementById('restricted-today').addEventListener('click', () => setDate(todayStr()));
     document.getElementById('restricted-date-picker').addEventListener('change', e => {
       if (e.target.value) setDate(e.target.value);
+    });
+    // 规则加量：日期联动 / 解析 / 配置 / 建议清单 / 一键添加
+    document.getElementById('rules-prev').addEventListener('click', () => setDate(shiftDate(currentDate, -1)));
+    document.getElementById('rules-today').addEventListener('click', () => setDate(todayStr()));
+    document.getElementById('rules-date-picker').addEventListener('change', e => { if (e.target.value) setDate(e.target.value); });
+    const parseCountsBtn = document.getElementById('rules-parse-counts');
+    if (parseCountsBtn) parseCountsBtn.addEventListener('click', () => fillRuleFromPaste());
+    const pasteToggle = document.getElementById('rules-paste-toggle');
+    if (pasteToggle) pasteToggle.addEventListener('click', () => {
+      if (readOnly) { toast('历史日期只读，无法解析'); return; }
+      const box = document.getElementById('rules-paste-box');
+      if (!box) return;
+      const open = box.hidden;
+      box.hidden = !open;
+      pasteToggle.textContent = open ? '收起粘贴' : '粘贴 3.0 数量';
+      if (open) document.getElementById('rules-counts-text')?.focus();
+    });
+    // 点击页面空白处收起点亮弹窗
+    document.addEventListener('click', e => {
+      if (!e.target.closest('.lit-picker') && !e.target.closest('.lit-cell')) closeLitPicker();
+    });
+    document.getElementById('rules-generate').addEventListener('click', generateRuleSuggestions);
+    document.getElementById('rules-add').addEventListener('click', addRuleSuggestions);
+    document.getElementById('rules-undo').addEventListener('click', undoLastAdd);
+    document.getElementById('rules-clear-input').addEventListener('click', clearRuleInput);
+    document.getElementById('rules-check-all').addEventListener('click', () => setAllRuleSuggestions(true));
+    document.getElementById('rules-uncheck-all').addEventListener('click', () => setAllRuleSuggestions(false));
+    const headCheck = document.getElementById('rules-head-check');
+    if (headCheck) headCheck.addEventListener('change', e => setAllRuleSuggestions(e.target.checked));
+    const rulesTbody = document.getElementById('rules-tbody');
+    if (rulesTbody) rulesTbody.addEventListener('change', e => {
+      const box = e.target.closest('.sug-check');
+      if (!box) return;
+      const input = ruleInputOf();
+      const s = input.suggestions[Number(box.dataset.index)];
+      if (!s || s.added || s.existed) return;
+      s.checked = box.checked;
+      save();
+      updateRulesPreview();
+      if (headCheck) headCheck.checked = input.suggestions.length > 0 && input.suggestions.every(x => x.checked || x.added);
+    });
+    // 点亮格子、规则说明标签都是 button，点击触发 click
+    document.getElementById('view-rules').addEventListener('click', e => {
+      const lit = e.target.closest('.lit-cell');
+      if (lit) { openLitPicker(lit.dataset.key, lit); return; }
+      const infoBtn = e.target.closest('.rule-info-btn, .rule-stat-chip');
+      if (infoBtn) { openRuleInfo(infoBtn.dataset.rule); return; }
     });
     // 可搜索账户下拉：聚焦/输入展开并筛选，点选项选中，点外部收起
     const accSearch = document.getElementById('account-search');
@@ -1917,8 +3028,6 @@
           draft.events = [v];
           if (eventConfig(v).needGoals && !draft.goals.length) draft.goals = [DEFAULT_ROAS_GOAL];
           draft.count = normalizeCount(draft.count, v);
-          draft.uacCount = draft.count;
-          draft.roasCount = draft.count;
         } else {
           const i = draft[key].indexOf(v);
           if (i >= 0) draft[key].splice(i, 1); else draft[key].push(v);
@@ -1950,8 +3059,6 @@
       if (readOnly) { toast('查看模式不能修改配置'); return; }
       const event = draft.events[0] || 'UAC2.5';
       draft.count = normalizeCount(btn.dataset.value, event);
-      draft.uacCount = draft.count;
-      draft.roasCount = draft.count;
       markDraft();
       renderConfig();
     });
@@ -1993,21 +3100,6 @@
       saveSideNote('');
       toast('便签已清空');
     });
-
-    // ROAS3.0 旧输入框保留兼容；值同步到通用条数
-    function setRoasCount(v) {
-      if (readOnly) { toast('查看模式不能修改配置'); return; }
-      draft.count = normalizeCount(normalizeRoasCount(v), draft.events[0] || 'ROAS3.0');
-      draft.roasCount = draft.count;
-      draft.uacCount = draft.count;
-      markDraft();
-      renderConfig();
-    }
-    document.getElementById('roas-count-minus').addEventListener('click', () => setRoasCount(draft.count - 1));
-    document.getElementById('roas-count-plus').addEventListener('click', () => setRoasCount(draft.count + 1));
-    const roasCountInput = document.getElementById('roas-count-input');
-    roasCountInput.addEventListener('change', () => setRoasCount(roasCountInput.value));
-    roasCountInput.addEventListener('blur', () => { roasCountInput.value = draft.count; });
 
     const goalWrap = document.getElementById('goal-tags-wrap');
     const goalInput = document.getElementById('goal-input');
@@ -2080,6 +3172,27 @@
       updateStorageHint();
     });
 
+    // 日报页「按日期查看」收起/展开（状态全局持久化，刷新后保持）
+    const historyToggle = document.getElementById('history-toggle');
+    const historyList = document.getElementById('history-list');
+    const historyCard = document.getElementById('history-card');
+    applyHistoryCollapsed = function (collapsed) {
+      historyList.hidden = !!collapsed;
+      historyCard.classList.toggle('is-collapsed', !!collapsed);
+      historyToggle.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+      historyToggle.title = collapsed ? '展开按日期查看' : '收起按日期查看';
+      historyToggle.querySelector('.config-toggle-text').textContent = collapsed ? '展开' : '收起';
+    };
+    applyHistoryCollapsed(historyCollapsed);
+    historyToggle.addEventListener('click', () => {
+      historyCollapsed = !historyCollapsed;
+      applyHistoryCollapsed(historyCollapsed);
+      store.ui = store.ui || {};
+      store.ui.historyCollapsed = historyCollapsed;
+      save();
+      updateStorageHint();
+    });
+
     ['filter-product', 'filter-country', 'filter-event', 'filter-status', 'search-input'].forEach(id => {
       document.getElementById(id).addEventListener('input', renderList);
       document.getElementById(id).addEventListener('change', renderList);
@@ -2091,10 +3204,11 @@
       if (readOnly) { e.target.checked = !e.target.checked; toast('查看模式不能修改任务完成状态'); return; }
       const t = findTask(e.target.dataset.id);
       if (!t) return;
+      pushUndo(snapshotDate(currentDate));
       t.done = e.target.checked;
       t.doneAt = t.done ? Date.now() : null;
       save();
-      renderOverview(); renderList(); renderHistory(); updateStorageHint();
+      renderOverview(); renderList(); renderHistory(); updateStorageHint(); syncUndoButtons();
     });
     tbody.addEventListener('click', e => {
       const btn = e.target.closest('.row-del');
@@ -2102,10 +3216,11 @@
       if (readOnly) { toast('查看模式不能删除任务'); return; }
       const rec = store.dates[currentDate];
       if (!rec) return;
+      pushUndo(snapshotDate(currentDate));
       rec.tasks = rec.tasks.filter(t => t.id !== btn.dataset.id);
       decrementSummaryLog(currentDate, 1);
       save();
-      renderConfigSummary(); renderOverview(); renderList(); renderHistory(); renderUacGapAlert(); updateStorageHint();
+      renderConfigSummary(); renderOverview(); renderList(); renderHistory(); renderUacGapAlert(); updateStorageHint(); syncUndoButtons();
       toast('已删除 1 条 campaign');
     });
 
@@ -2120,13 +3235,18 @@
       if (!tasks.length) { toast('当天清单为空'); return; }
       if (!confirm(`确定清空 ${currentDate} 的 ${tasks.length} 条 campaign 吗？`)) return;
       const rec = store.dates[currentDate];
+      pushUndo(snapshotDate(currentDate));
       rec.tasks = [];
-      // 仅清除已添加摘要，保留撤回历史栈：清空后仍可继续逐步撤回，退到栈空按钮才变灰
+      // 清除摘要与已添加标记，清空前的完整快照已入撤回栈，点「撤回」可恢复
       delete rec.summaryLog;
+      delete rec.coverAdded;
+      delete rec.gapAdded;
+      delete rec.dailyAdded;
       save();
-      renderConfig(); renderOverview(); renderList(); renderHistory(); renderUacGapAlert(); applyReadOnly(); updateStorageHint();
-      toast('已清空本日清单');
+      renderConfig(); renderOverview(); renderList(); renderHistory(); renderUacGapAlert(); applyReadOnly(); updateStorageHint(); syncUndoButtons();
+      toast('已清空本日清单，可点「撤回」恢复');
     });
+    document.getElementById('list-undo').addEventListener('click', undoLastAdd);
 
     document.getElementById('history-list').addEventListener('click', e => {
       const copy = e.target.closest('.hi-copy');
@@ -2159,19 +3279,18 @@
       document.getElementById('report-text').textContent = buildReportText(date);
       renderRestricted();
     });
-    // 待办勾选 + 自由文本：写入所选日期的 reportExtra
+    // 视频产出勾选 + 自由文本：写入所选日期的 reportExtra
     function updateReportExtra() {
       const date = document.getElementById('report-date').value;
       if (!date) { toast('请先选择日报日期'); return null; }
       const extra = ensureRes(date).reportExtra;
-      extra.taskChecked = document.getElementById('report-task-checked').checked;
       extra.videoUpdated = document.getElementById('report-video-updated').checked;
       extra.text = document.getElementById('report-extra').value;
       save();
       document.getElementById('report-text').textContent = buildReportText(date);
       return date;
     }
-    ['report-task-checked', 'report-video-updated'].forEach(id => {
+    ['report-video-updated'].forEach(id => {
       document.getElementById(id).addEventListener('change', updateReportExtra);
     });
     document.getElementById('report-extra').addEventListener('input', updateReportExtra);
@@ -2245,6 +3364,19 @@
       }
     });
 
+    // 广告账户批量粘贴识别弹窗
+    document.getElementById('account-bulk-paste').addEventListener('click', openBulkPaste);
+    document.getElementById('bulk-paste-modal').addEventListener('click', e => {
+      if (e.target === e.currentTarget || e.target.closest('#bulk-paste-close') || e.target.closest('#bulk-paste-cancel')) {
+        closeBulkPaste(); return;
+      }
+      if (e.target.closest('#bulk-paste-confirm')) { confirmBulkPaste(); return; }
+    });
+    document.getElementById('bulk-paste-text').addEventListener('input', renderBulkPastePreview);
+    document.addEventListener('keydown', e => {
+      if (e.key === 'Escape' && !document.getElementById('bulk-paste-modal').hidden) closeBulkPaste();
+    });
+
     document.getElementById('view-settings').addEventListener('click', e => {
       // 每日补建规则：展开添加表单 / 取消 / 确认添加 / 删除
       if (e.target.closest('#daily-build-add-toggle')) {
@@ -2307,6 +3439,7 @@
         save();
         renderMonitorChips();
         renderUacGapAlert();
+        renderRules();
         return;
       }
       const toggle = e.target.closest('.acc-toggle');
@@ -2352,34 +3485,31 @@
     document.getElementById('import-json').addEventListener('change', e => {
       const file = e.target.files[0];
       if (!file) return;
+      if (file.size > 20 * 1024 * 1024) {
+        toast('备份文件超过 20MB，无法导入');
+        e.target.value = '';
+        return;
+      }
       const reader = new FileReader();
+      reader.onerror = () => { toast('读取备份文件失败'); e.target.value = ''; };
       reader.onload = () => {
         try {
-          const data = JSON.parse(reader.result);
-          if (!data || !data.settings || !data.dates) throw new Error('文件格式不正确');
+          const next = sanitizeStore(JSON.parse(reader.result)); // 校验通过前不改动当前数据
           if (!confirm('导入将覆盖当前所有数据，确定继续？')) return;
-          store = { settings: data.settings, dates: data.dates, lastDraft: data.lastDraft || null };
+          store = next;
           undoStack = []; // 撤回栈只属于旧数据，导入后清空避免污染新数据
-          // 与 loadStore 一致：补全可能缺失的字段，避免导入旧备份后整页空白
-          if (!Array.isArray(store.settings.products)) store.settings.products = DEFAULT_SETTINGS.products.slice();
-          if (!Array.isArray(store.settings.countries)) store.settings.countries = DEFAULT_SETTINGS.countries.slice();
-          if (!Array.isArray(store.settings.goals)) store.settings.goals = DEFAULT_SETTINGS.goals.slice();
-          store.settings.accounts = normalizeAccounts(store.settings.accounts);
-          store.settings.processBase = normalizeProcessBase(store.settings.processBase);
-          store.settings.workdayBase = normalizeWorkdayBase(store.settings.workdayBase);
-          store.settings.monitorProducts = normalizeMonitorProducts(store.settings.monitorProducts, store.settings.products);
-          store.settings.monitorCountries = normalizeMonitorCountries(store.settings.monitorCountries, store.settings.countries);
-          store.settings.dailyBuild = normalizeDailyBuild(store.settings.dailyBuild, store.settings);
-          store.ui = data.ui && typeof data.ui === 'object' ? data.ui : {};
+          migrateTasks(); migrateSuffix(); migrateDailySkip();
           gapExpanded = !!(store.ui && store.ui.gapExpanded);
           accountCollapsed = !!(store.ui && store.ui.accountCollapsed);
+          historyCollapsed = !!(store.ui && store.ui.historyCollapsed);
           applyAccountCollapsed(accountCollapsed);
+          applyHistoryCollapsed(historyCollapsed);
           save();
           draft = normalizeDraft(store.lastDraft);
-          populateFilters(); setDate(currentDate); renderManagers(); renderHistory(); updateStorageHint();
+          populateFilters(); setDate(currentDate); renderManagers(); updateStorageHint();
           toast('导入成功');
         } catch (err) { toast('导入失败：' + err.message); }
-        e.target.value = '';
+        finally { e.target.value = ''; }
       };
       reader.readAsText(file);
     });
@@ -2396,10 +3526,13 @@
     if (readOnly) { toast('查看模式不能修改任务完成状态，请点「今天」返回当天'); return; }
     const list = getFilteredTasks();
     if (!list.length) { toast('当前没有可操作的 campaign'); return; }
+    const changed = list.some(t => !!t.done !== !!done);
+    if (!changed) { toast(done ? '已全部勾选' : '已全部取消勾选'); return; }
     const now = Date.now();
+    pushUndo(snapshotDate(currentDate));
     list.forEach(t => { t.done = done; t.doneAt = done ? now : null; });
     save();
-    renderOverview(); renderList(); renderHistory(); updateStorageHint();
+    renderOverview(); renderList(); renderHistory(); updateStorageHint(); syncUndoButtons();
     toast(done ? `已勾选 ${list.length} 条` : `已取消 ${list.length} 条`);
   }
 
@@ -2410,18 +3543,17 @@
     // 事件绑定放最前：即使后续数据迁移/渲染出问题，按钮依然可点
     safeStep(bindEvents);
     safeStep(migrateTasks);
-    safeStep(upgradeNotes);
     safeStep(migrateSuffix);
     safeStep(migrateDailySkip);
     safeStep(updateSidebarDate);
     safeStep(renderSideNote);
     safeStep(populateFilters);
     safeStep(renderManagers);
-    safeStep(() => setDate(currentDate));
-    safeStep(renderHistory);
-    safeStep(updateStorageHint);
     // 把本次初始化中恢复/迁移的数据写回本地，确保修复持久化
     safeStep(save);
+    safeStep(() => setDate(currentDate)); // setDate 内部已包含 renderHistory 与只读刷新
+    safeStep(updateStorageHint);
+    setInterval(checkDayRollover, 30000);
   }
   init();
 })();
